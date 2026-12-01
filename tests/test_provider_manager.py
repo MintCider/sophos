@@ -7,7 +7,6 @@ from sophos.llm.provider import normalize_provider_policy
 from sophos.llm.provider_manager import (
     ProviderManager,
     _normalize_base_urls,
-    normalize_gemini_base_url,
     resolve_base_url,
 )
 
@@ -94,25 +93,11 @@ class CollectorProviderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BaseUrlNormalizationTests(unittest.TestCase):
-    def test_gemini_base_url_normalizes_to_v1beta_unless_versioned(self) -> None:
-        self.assertEqual(
-            normalize_gemini_base_url("https://generativelanguage.googleapis.com"),
-            "https://generativelanguage.googleapis.com/v1beta",
-        )
-        self.assertEqual(
-            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/"),
-            "https://generativelanguage.googleapis.com/v1beta",
-        )
-        self.assertEqual(
-            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1"),
-            "https://generativelanguage.googleapis.com/v1",
-        )
-
-    def test_resolve_base_url_derives_standard_endpoints_per_type(self) -> None:
+    def test_explicit_gemini_url_is_preserved_for_standard_and_vertex_endpoints(self) -> None:
         urls = _normalize_base_urls(
             {
                 "openai": "https://gateway.example/v1/",
-                "gemini": "https://generativelanguage.googleapis.com/",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta/",
                 "anthropic": "https://api.anthropic.com/v1/",
             }
         )
@@ -120,7 +105,19 @@ class BaseUrlNormalizationTests(unittest.TestCase):
         self.assertEqual(urls["gemini"], "https://generativelanguage.googleapis.com/v1beta")
         self.assertEqual(urls["anthropic"], "https://api.anthropic.com")
 
-        # Fallback derivation from openai URL when explicit gemini/anthropic URL is omitted
+        vertex = _normalize_base_urls(
+            {"gemini": "https://aiplatform.googleapis.com/v1/publishers/google/"}
+        )
+        self.assertEqual(
+            vertex["gemini"],
+            "https://aiplatform.googleapis.com/v1/publishers/google",
+        )
+        self.assertEqual(
+            resolve_base_url(vertex, "gemini"),
+            "https://aiplatform.googleapis.com/v1/publishers/google",
+        )
+
+    def test_resolve_base_url_derives_fallback_endpoints_from_openai(self) -> None:
         openai_only = {"openai": "https://generativelanguage.googleapis.com/v1beta/openai"}
         self.assertEqual(
             resolve_base_url(openai_only, "gemini"),
@@ -176,7 +173,7 @@ class FetchModelsParallelTests(unittest.IsolatedAsyncioTestCase):
             "base_urls": {
                 "openai": "https://gw.example/v1",
                 "anthropic": "https://gw.example/claude",
-                "gemini": "https://gw.example/gemini",
+                "gemini": "https://gw.example/gemini/v1beta",
             },
             "api_key": "secret",
         }

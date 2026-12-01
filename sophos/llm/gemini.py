@@ -35,14 +35,6 @@ _MAX_REQUEST_ATTEMPTS = 3
 _INITIAL_RETRY_DELAY_SECONDS = 1.0
 _MAX_RETRY_DELAY_SECONDS = 30.0
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
-_GEMINI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?$")
-
-
-def _normalize_gemini_root(base_url: str) -> str:
-    stripped = base_url.strip().rstrip("/")
-    if not stripped or _GEMINI_VERSION_SUFFIX_RE.search(stripped):
-        return stripped
-    return f"{stripped}/v1beta"
 
 
 class GeminiToolCallFormatError(ValueError):
@@ -153,7 +145,7 @@ class GeminiProvider(LLMProvider):
         stream: bool = True,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
-        self._root = _normalize_gemini_root(base_url)
+        self._root = base_url.strip().rstrip("/")
         self._api_key = api_key
         self._model = model
         self._default_temperature = default_temperature

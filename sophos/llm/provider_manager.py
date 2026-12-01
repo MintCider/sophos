@@ -28,18 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 _VALID_API_TYPES = {"openai", "gemini", "anthropic"}
-_GEMINI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?$")
 _OPENAI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?(?:/openai)?$")
-
-
-def normalize_gemini_base_url(url: str) -> str:
-    """规范化 Gemini Base URL：去尾部斜杠，无显式版本后缀时补齐标准 /v1beta。"""
-    stripped = url.strip().rstrip("/")
-    if not stripped:
-        return ""
-    if _GEMINI_VERSION_SUFFIX_RE.search(stripped):
-        return stripped
-    return f"{stripped}/v1beta"
 
 
 def _normalize_base_urls(raw: Any) -> dict[str, str]:
@@ -55,9 +44,7 @@ def _normalize_base_urls(raw: Any) -> dict[str, str]:
         stripped = value.strip().rstrip("/")
         if not stripped:
             continue
-        if key == "gemini":
-            stripped = normalize_gemini_base_url(stripped)
-        elif key == "anthropic":
+        if key == "anthropic":
             stripped = stripped.removesuffix("/v1")
         normalized[key] = stripped
     return normalized
@@ -68,7 +55,7 @@ def resolve_base_url(base_urls: Any, api_type: str) -> str:
 
     规范约定：
     - openai:    含版本路径（如 https://api.openai.com/v1）
-    - gemini:    含版本路径（如 https://generativelanguage.googleapis.com/v1beta）
+    - gemini:    填到 models 的父级路径（如 https://generativelanguage.googleapis.com/v1beta 或 https://aiplatform.googleapis.com/v1/publishers/google）
     - anthropic: 不含 /v1（如 https://api.anthropic.com，请求时拼 /v1/messages）
     """
     base_urls = _normalize_base_urls(base_urls)
@@ -80,7 +67,7 @@ def resolve_base_url(base_urls: Any, api_type: str) -> str:
         return openai_url
     root = _OPENAI_VERSION_SUFFIX_RE.sub("", openai_url)
     if api_type == "gemini":
-        return normalize_gemini_base_url(root)
+        return f"{root}/v1beta"
     return root
 
 

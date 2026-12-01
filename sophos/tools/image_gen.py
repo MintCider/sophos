@@ -16,7 +16,7 @@ from uuid import uuid4
 import aiohttp
 
 from sophos import observability
-from sophos.llm.provider_manager import normalize_gemini_base_url, resolve_base_url
+from sophos.llm.provider_manager import resolve_base_url
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
 from sophos.tools.base import Tool
@@ -539,7 +539,7 @@ class ImageGenerationTool(Tool):
         *,
         provider_alias: str = "",
     ) -> tuple[str | None, str | None]:
-        gemini_base = normalize_gemini_base_url(base_url)
+        gemini_base = base_url.strip().rstrip("/")
         url = f"{gemini_base}/models/{model}:generateImages"
         config: dict[str, Any] = {"numberOfImages": 1}
         if size and size != "auto":
