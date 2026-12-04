@@ -26,7 +26,9 @@ from sophos.llm.provider import CachePlan, LLMProvider, ProviderRequestOptions
 
 if TYPE_CHECKING:
     from sophos.file_store import FileStore
+    from sophos.llm.embedding import EmbeddingProvider
     from sophos.message_store import MessageStore
+    from sophos.stickers import StickerStore
 
 logger = logging.getLogger(__name__)
 
@@ -384,6 +386,9 @@ async def process_message_images(
     file_store: FileStore | None = None,
     message_id: int | None = None,
     store: MessageStore | None = None,
+    sticker_store: StickerStore | None = None,
+    sender_identity_id: int | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
 ) -> list[dict[str, Any]]:
     """处理消息中所有图片段，返回 [{file_id?, hash, description, status}, ...]。"""
     image_entries = [
@@ -443,6 +448,24 @@ async def process_message_images(
             on_first_token=on_first_token,
             attempts=attempts,
         )
+        if sticker_store is not None and seg_data.get("is_sticker") and conversation_id is not None:
+            try:
+                sticker = await sticker_store.observe_inbound(
+                    stored=stored,
+                    image_bytes=image_data,
+                    conversation_id=conversation_id,
+                    sender_identity_id=sender_identity_id,
+                    message_id=message_id,
+                    vision_provider=vision_provider,
+                    embedding_provider=embedding_provider,
+                    description_hint=str(info.get("description") or ""),
+                )
+                if sticker is not None and sticker.status == "active":
+                    info["sticker_id"] = sticker.id
+                    if sticker.usage and not info.get("description"):
+                        info["description"] = sticker.usage
+            except Exception:
+                logger.warning("Sticker observation failed for file_id=%s", stored.id, exc_info=True)
         return info, attachment_row
 
     results = await asyncio.gather(

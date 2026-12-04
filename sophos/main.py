@@ -29,6 +29,7 @@ from sophos.onebot_api import OneBotAPI
 from sophos.pipeline import INGEST_STAGES, RESPONSE_STAGES, Pipeline, PipelineContext, _get_registry
 from sophos.platform import PlatformAdapter
 from sophos.platform_store import PlatformStore
+from sophos.stickers import StickerStore
 from sophos.tools.image_gen import fail_interrupted_image_generations, init_image_config
 
 logger = logging.getLogger("sophos")
@@ -47,6 +48,7 @@ async def handle_event(
     memory_store: MemoryStore | None = None,
     file_store: FileStore | None = None,
     avatar_service: AvatarService | None = None,
+    sticker_store: StickerStore | None = None,
 ) -> None:
     """Normalize and process one platform event through the core pipeline."""
     message = await adapter.normalize_event(event)
@@ -61,6 +63,7 @@ async def handle_event(
         session,
         file_store=file_store,
         avatar_service=avatar_service,
+        sticker_store=sticker_store,
     )
     if memory_store is not None:
         ctx.state["memory_store"] = memory_store
@@ -78,6 +81,7 @@ async def ws_loop(
     memory_store: MemoryStore | None = None,
     file_store: FileStore | None = None,
     avatar_service: AvatarService | None = None,
+    sticker_store: StickerStore | None = None,
 ) -> None:
     """连接 OneBot 11 WebSocket（NapCat、SnowLuma 等）并持续监听消息。"""
     ws_url = settings.onebot_ws_url
@@ -125,6 +129,7 @@ async def ws_loop(
             memory_store=memory_store,
             file_store=file_store,
             avatar_service=avatar_service,
+            sticker_store=sticker_store,
         )
 
     async with aiohttp.ClientSession() as session:
@@ -179,6 +184,7 @@ async def start() -> None:
     platform_store = PlatformStore(pool)
     router = AdapterRouter()
     avatar_service = AvatarService(pool, file_store, adapter_router=router)
+    sticker_store = StickerStore(pool, file_store)
     message_service = MessageService(store, platform_store, router, file_store=file_store)
     interrupted = await store.fail_interrupted_enrichments()
     if interrupted:
@@ -210,6 +216,7 @@ async def start() -> None:
         adapter_router=router,
         file_store=file_store,
         avatar_service=avatar_service,
+        sticker_store=sticker_store,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -231,6 +238,7 @@ async def start() -> None:
             memory_store=memory_store,
             file_store=file_store,
             avatar_service=avatar_service,
+            sticker_store=sticker_store,
         )
     finally:
         avatar_task.cancel()

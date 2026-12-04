@@ -234,7 +234,17 @@ async def run_file_cleanup(
     *,
     include_disk_sweep: bool = False,
 ) -> dict[str, Any]:
-    """执行本地文件缓存淘汰、孤儿回收及可选磁盘巡检。"""
+    """执行表情包过期清理、本地文件缓存淘汰、孤儿回收及可选磁盘巡检。"""
+    from sophos.stickers import cleanup_stickers
+
+    stickers: dict[str, int] = {}
+    pool = getattr(file_store, "_pool", None)
+    if pool is not None:
+        try:
+            stickers = await cleanup_stickers(pool)
+        except Exception:
+            logger.debug("Skipping sticker cleanup", exc_info=True)
+
     cache_max = _require_positive_int(
         runtime_config.get("cleanup_files_cache_max_bytes"),
         "cleanup_files_cache_max_bytes",
@@ -242,6 +252,8 @@ async def run_file_cleanup(
     cache = await file_store.evict_cache(cache_max)
     orphans = await file_store.collect_orphans()
     result: dict[str, Any] = {"cache": cache, "orphans": orphans}
+    if stickers:
+        result["stickers"] = stickers
     if include_disk_sweep:
         result["disk_sweep"] = await file_store.sweep_disk()
     return result

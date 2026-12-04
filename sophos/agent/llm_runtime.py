@@ -55,7 +55,7 @@ class LLMWorkflowContext:
     context_refresher: ContextRefresher | None = None
     max_rounds_per_node: int = 10
     completion_tools: frozenset[str] = field(
-        default_factory=lambda: frozenset({"send_message", "finish_without_reply"}),
+        default_factory=lambda: frozenset({"send_message", "send_sticker", "finish_without_reply"}),
     )
     system_prompt_renderer: Callable[[NodeSpec], str | None] | None = None
     on_step: Callable[[str, str, dict[str, Any]], None] | None = None

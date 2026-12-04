@@ -1246,8 +1246,12 @@ class ProviderManager:
                 await self._pool.execute(
                     "ALTER TABLE memories ADD COLUMN embedding_new vector;",
                 )
+            with suppress(asyncpg.DuplicateColumnError):
+                await self._pool.execute(
+                    "ALTER TABLE stickers ADD COLUMN embedding_new vector;",
+                )
 
-            # 分批 re-embed
+            # 分批 re-embed memories
             batch_size = 50
             total = 0
             while True:
@@ -1267,13 +1271,53 @@ class ProviderManager:
                             str(vec),
                         )
                 total += len(rows)
-                logger.info("Migration progress: %d rows re-embedded", total)
+                logger.info("Migration progress: %d memory rows re-embedded", total)
+
+            # 分批 re-embed stickers
+            from sophos.stickers import sticker_embedding_text
+
+            sticker_total = 0
+            while True:
+                s_rows = await self._pool.fetch(
+                    """
+                    SELECT id, usage, image_text, description, aliases
+                    FROM stickers
+                    WHERE status = 'active' AND embedding_new IS NULL
+                    ORDER BY id
+                    LIMIT $1
+                    """,
+                    batch_size,
+                )
+                if not s_rows:
+                    break
+                s_texts = [
+                    sticker_embedding_text(
+                        r["usage"] or "",
+                        r["image_text"] or "",
+                        r["description"] or "",
+                        r["aliases"] or (),
+                    )
+                    or "表情包"
+                    for r in s_rows
+                ]
+                s_vectors = await new_provider.embed(s_texts)
+                async with self._pool.acquire() as conn:
+                    for row, vec in zip(s_rows, s_vectors, strict=True):
+                        await conn.execute(
+                            "UPDATE stickers SET embedding_new = $2::vector WHERE id = $1",
+                            row["id"],
+                            str(vec),
+                        )
+                sticker_total += len(s_rows)
+                logger.info("Migration progress: %d sticker rows re-embedded", sticker_total)
 
             # 原子切换
             async with self._pool.acquire() as conn:
                 await conn.execute("DROP INDEX IF EXISTS idx_memories_embedding;")
                 await conn.execute("ALTER TABLE memories DROP COLUMN embedding;")
                 await conn.execute("ALTER TABLE memories RENAME COLUMN embedding_new TO embedding;")
+                await conn.execute("ALTER TABLE stickers DROP COLUMN embedding;")
+                await conn.execute("ALTER TABLE stickers RENAME COLUMN embedding_new TO embedding;")
                 try:
                     await conn.execute(
                         "CREATE INDEX idx_memories_embedding ON memories USING hnsw (embedding vector_cosine_ops);"

@@ -36,6 +36,7 @@ CACHE_REF_TABLES: tuple[tuple[str, str], ...] = (("attachments", "file_id"),)
 PINNED_REF_TABLES: tuple[tuple[str, str], ...] = (
     ("image_assets", "file_id"),
     ("avatars", "file_id"),
+    ("stickers", "file_id"),
 )
 
 _PILLOW_MIME: dict[str, str] = {

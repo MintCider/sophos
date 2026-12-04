@@ -59,6 +59,7 @@ from sophos.memory.profile import build_core_profile_block, build_user_profile_b
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
+from sophos.stickers import StickerStore, format_top_stickers_block
 from sophos.tools.avatars import AVATAR_TOOLS
 from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS
 from sophos.tools.image_assets import IMAGE_ASSET_TOOLS
@@ -66,6 +67,7 @@ from sophos.tools.image_gen import IMAGE_GEN_TOOLS
 from sophos.tools.memory import MEMORY_TOOLS
 from sophos.tools.messaging import ALL_MESSAGING_TOOLS
 from sophos.tools.registry import ToolRegistry
+from sophos.tools.stickers import STICKER_TOOLS
 from sophos.tools.vision import VISION_TOOLS
 from sophos.tools.web import WEB_TOOLS
 from sophos.vision import process_message_images
@@ -95,6 +97,7 @@ class PipelineContext:
     session: aiohttp.ClientSession
     file_store: FileStore | None = None
     avatar_service: AvatarService | None = None
+    sticker_store: StickerStore | None = None
 
     # ── 可变状态（stage 间共享）──
     state: dict[str, Any] = field(default_factory=dict)
@@ -110,6 +113,7 @@ class PipelineContext:
         session: aiohttp.ClientSession,
         file_store: FileStore | None = None,
         avatar_service: AvatarService | None = None,
+        sticker_store: StickerStore | None = None,
     ) -> "PipelineContext":
         """从适配器规范化消息构建内部上下文。"""
         segments = message.segments
@@ -128,6 +132,7 @@ class PipelineContext:
             session=session,
             file_store=file_store,
             avatar_service=avatar_service,
+            sticker_store=sticker_store,
         )
 
 
@@ -234,6 +239,10 @@ async def _process_event_images(
 
     tracker = get_run_tracker()
     tracker.stage("vision", ctx.conversation_id, {"status": "started", "message_id": message_id})
+    sender_obj = getattr(getattr(ctx, "message", None), "sender", None)
+    sender_identity_id = sender_obj.identity_id if sender_obj is not None else None
+    get_embed = getattr(ctx.provider_mgr, "get_embedding_provider", None)
+    embedding_provider = get_embed() if callable(get_embed) else None
     recognition = asyncio.create_task(
         process_message_images(
             ctx.segments,
@@ -247,6 +256,9 @@ async def _process_event_images(
             file_store=getattr(ctx, "file_store", None),
             message_id=message_id,
             store=ctx.store,
+            sticker_store=getattr(ctx, "sticker_store", None),
+            sender_identity_id=sender_identity_id,
+            embedding_provider=embedding_provider,
         )
     )
     done, _ = await asyncio.wait({recognition}, timeout=runtime_config.get("vision_defer_seconds"))
@@ -333,6 +345,7 @@ def _get_registry() -> ToolRegistry:
             + MEMORY_TOOLS
             + VISION_TOOLS
             + AVATAR_TOOLS
+            + STICKER_TOOLS
             + WEB_TOOLS
             + IMAGE_GEN_TOOLS
             + IMAGE_ASSET_TOOLS
@@ -481,6 +494,17 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
     except Exception:
         logger.warning("Failed to build avatar change notice", exc_info=True)
 
+    # ── 常用表情包栏（每轮按热度动态注入尾部，不破坏前缀缓存）──
+    sticker_store = getattr(ctx, "sticker_store", None)
+    if sticker_store is not None:
+        try:
+            top_stickers = await sticker_store.get_top_stickers(conversation_id=ctx.conversation_id)
+            sticker_block = format_top_stickers_block(top_stickers)
+            if sticker_block:
+                turn_blocks.append(sticker_block)
+        except Exception:
+            logger.warning("Failed to build top stickers block", exc_info=True)
+
     prompt_values["context_blocks"] = "\n---\n".join(static_system_blocks)
     messages.append({"role": "user", "content": format_turn_runtime_block(prompt_values, turn_blocks)})
     prompt_versions: dict[str, int | None] = {}
@@ -578,6 +602,7 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         "pool": get_pool(),
         "file_store": getattr(ctx, "file_store", None),
         "avatar_service": getattr(ctx, "avatar_service", None),
+        "sticker_store": getattr(ctx, "sticker_store", None),
     }
     if memory_store:
         tool_context["memory_store"] = memory_store

@@ -18,11 +18,15 @@ import {
   useMessage,
 } from 'naive-ui'
 import {
+  Ban,
   BookmarkPlus,
+  CheckCircle2,
   Copy,
   ExternalLink,
   Pencil,
   RefreshCw,
+  RotateCcw,
+  SmilePlus,
   Trash2,
   Upload,
 } from 'lucide-vue-next'
@@ -101,9 +105,33 @@ interface FileRecord {
   last_used_at: string | null
 }
 
+interface StickerItem {
+  id: number
+  file_id: number | null
+  phash: string
+  animated: boolean
+  width: number | null
+  height: number | null
+  status: 'candidate' | 'active' | 'deleted' | 'blocked'
+  source: string
+  scope_type: 'global' | 'conversation'
+  scope_id: number
+  usage: string
+  image_text: string
+  description: string
+  aliases: string[]
+  send_count: number
+  sighting_count: number
+  variant_count: number
+  last_sent_at: string | null
+  created_at: string | null
+  updated_at: string | null
+  deleted_at: string | null
+}
+
 const message = useMessage()
 
-const activeTab = ref<'assets' | 'generations' | 'files'>('assets')
+const activeTab = ref<'assets' | 'stickers' | 'generations' | 'files'>('assets')
 const stats = ref<StorageStats | null>(null)
 const cleaning = ref(false)
 
@@ -111,6 +139,27 @@ const cleaning = ref(false)
 const assets = ref<ImageAssetItem[]>([])
 const assetsLoading = ref(false)
 const assetKindFilter = ref<string>('')
+
+// ── 表情包 ──
+const stickers = ref<StickerItem[]>([])
+const stickersLoading = ref(false)
+const stickerStatusFilter = ref<string>('active')
+const stickerScopeFilter = ref<string>('')
+const stickerQuery = ref('')
+const stickerCounts = ref<Record<string, number>>({ active: 0, candidate: 0, deleted: 0, blocked: 0 })
+const stickerModalOpen = ref(false)
+const editingStickerId = ref<number | null>(null)
+const stickerSaving = ref(false)
+const stickerUploadFile = ref<File | null>(null)
+const stickerForm = reactive({
+  file_id: '',
+  usage: '',
+  image_text: '',
+  description: '',
+  aliases: '',
+  scope_type: 'global' as 'global' | 'conversation',
+  scope_id: '',
+})
 
 // ── 绘图历史 ──
 const generations = ref<ImageGenItem[]>([])
@@ -167,6 +216,25 @@ const fileKindOptions = [
   { label: '全部类型', value: '' },
   { label: '图片', value: 'image' },
   { label: '通用文件', value: 'file' },
+]
+
+const stickerStatusOptions = computed(() => [
+  { label: `使用中 (${stickerCounts.value.active ?? 0})`, value: 'active' },
+  { label: `候选中 (${stickerCounts.value.candidate ?? 0})`, value: 'candidate' },
+  { label: `已删除 (${stickerCounts.value.deleted ?? 0})`, value: 'deleted' },
+  { label: `已屏蔽 (${stickerCounts.value.blocked ?? 0})`, value: 'blocked' },
+  { label: '全部状态', value: 'all' },
+])
+
+const stickerScopeFilterOptions = [
+  { label: '全部范围', value: '' },
+  { label: '全局共享', value: 'global' },
+  { label: '仅限单群', value: 'conversation' },
+]
+
+const stickerScopeOptions = [
+  { label: '全局共享 (global)', value: 'global' },
+  { label: '仅限指定会话 (conversation)', value: 'conversation' },
 ]
 
 const pinnedTotal = computed(() => {
@@ -274,8 +342,140 @@ async function loadFiles() {
   }
 }
 
+async function loadStickers() {
+  stickersLoading.value = true
+  try {
+    const params: Record<string, string | number> = {
+      status: stickerStatusFilter.value,
+      limit: 100,
+    }
+    if (stickerScopeFilter.value) params.scope_type = stickerScopeFilter.value
+    if (stickerQuery.value.trim()) params.q = stickerQuery.value.trim()
+    const { data } = await api.get('/stickers', { params })
+    stickers.value = data.items ?? []
+    if (data.counts) stickerCounts.value = data.counts
+  } catch (error) {
+    message.error(errorReason(error, '加载表情包失败'))
+  } finally {
+    stickersLoading.value = false
+  }
+}
+
 async function refreshAll() {
-  await Promise.all([loadStats(), loadAssets(), loadGenerations(), loadFiles()])
+  await Promise.all([loadStats(), loadAssets(), loadStickers(), loadGenerations(), loadFiles()])
+}
+
+function openCreateSticker(prefillFileId?: number | null) {
+  editingStickerId.value = null
+  stickerUploadFile.value = null
+  stickerForm.file_id = prefillFileId ? String(prefillFileId) : ''
+  stickerForm.usage = ''
+  stickerForm.image_text = ''
+  stickerForm.description = ''
+  stickerForm.aliases = ''
+  stickerForm.scope_type = 'global'
+  stickerForm.scope_id = ''
+  stickerModalOpen.value = true
+}
+
+function openEditSticker(item: StickerItem) {
+  editingStickerId.value = item.id
+  stickerUploadFile.value = null
+  stickerForm.file_id = item.file_id ? String(item.file_id) : ''
+  stickerForm.usage = item.usage
+  stickerForm.image_text = item.image_text
+  stickerForm.description = item.description
+  stickerForm.aliases = (item.aliases ?? []).join(', ')
+  stickerForm.scope_type = item.scope_type
+  stickerForm.scope_id = item.scope_id ? String(item.scope_id) : ''
+  stickerModalOpen.value = true
+}
+
+function onStickerFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  stickerUploadFile.value = input.files?.[0] ?? null
+}
+
+async function submitSticker() {
+  stickerSaving.value = true
+  try {
+    const scopeId = stickerForm.scope_type === 'conversation' ? Number(stickerForm.scope_id || 0) : 0
+    if (editingStickerId.value !== null) {
+      await api.patch(`/stickers/${editingStickerId.value}`, {
+        usage: stickerForm.usage.trim(),
+        image_text: stickerForm.image_text.trim(),
+        description: stickerForm.description.trim(),
+        aliases: stickerForm.aliases,
+        scope_type: stickerForm.scope_type,
+        scope_id: scopeId,
+      })
+      message.success('表情包已更新')
+    } else if (stickerUploadFile.value) {
+      const form = new FormData()
+      form.append('file', stickerUploadFile.value)
+      form.append('usage', stickerForm.usage.trim())
+      form.append('image_text', stickerForm.image_text.trim())
+      form.append('description', stickerForm.description.trim())
+      form.append('aliases', stickerForm.aliases)
+      form.append('scope_type', stickerForm.scope_type)
+      form.append('scope_id', String(scopeId))
+      await api.post('/stickers', form)
+      message.success('表情包已上传')
+    } else if (stickerForm.file_id.trim()) {
+      await api.post('/stickers', {
+        file_id: Number(stickerForm.file_id.trim()),
+        usage: stickerForm.usage.trim(),
+        image_text: stickerForm.image_text.trim(),
+        description: stickerForm.description.trim(),
+        aliases: stickerForm.aliases,
+        scope_type: stickerForm.scope_type,
+        scope_id: scopeId,
+      })
+      message.success('已收录到表情包库')
+    } else {
+      message.warning('请选择图片文件或填写 file_id')
+      return
+    }
+    stickerModalOpen.value = false
+    await Promise.all([loadStats(), loadStickers(), loadFiles()])
+  } catch (error) {
+    message.error(errorReason(error, '保存表情包失败'))
+  } finally {
+    stickerSaving.value = false
+  }
+}
+
+async function promoteSticker(item: StickerItem) {
+  try {
+    await api.post(`/stickers/${item.id}/promote`, {
+      scope_type: item.scope_type,
+      scope_id: item.scope_id,
+    })
+    message.success(`已晋升 #s${item.id}`)
+    await Promise.all([loadStats(), loadStickers(), loadFiles()])
+  } catch (error) {
+    message.error(errorReason(error, '晋升失败'))
+  }
+}
+
+async function deleteSticker(id: number, block = false) {
+  try {
+    await api.delete(`/stickers/${id}`, { params: block ? { block: 'true' } : undefined })
+    message.success(block ? `已屏蔽 #s${id}` : `已移入已删除 #s${id}`)
+    await Promise.all([loadStats(), loadStickers()])
+  } catch (error) {
+    message.error(errorReason(error, '操作失败'))
+  }
+}
+
+async function restoreSticker(id: number) {
+  try {
+    await api.patch(`/stickers/${id}`, { status: 'active' })
+    message.success(`已恢复 #s${id}`)
+    await Promise.all([loadStats(), loadStickers()])
+  } catch (error) {
+    message.error(errorReason(error, '恢复失败'))
+  }
 }
 
 function openCreateAsset(prefillFileId?: number | null) {
@@ -377,6 +577,7 @@ async function copyText(text: string) {
 }
 
 watch(assetKindFilter, () => void loadAssets())
+watch([stickerStatusFilter, stickerScopeFilter], () => void loadStickers())
 watch(genStatusFilter, () => void loadGenerations())
 watch([fileKindFilter, fileStoredOnly], () => void loadFiles())
 
@@ -431,7 +632,7 @@ onMounted(() => void refreshAll())
         <div class="stat-label">受保护文件</div>
         <div class="stat-value">{{ formatBytes(pinnedTotal.bytes) }}</div>
         <div class="stat-meta">
-          共 {{ pinnedTotal.count }} 个 · 素材 {{ stats.pinned.image_assets?.count ?? 0 }} · 头像 {{ stats.pinned.avatars?.count ?? 0 }}
+          素材 {{ stats.pinned.image_assets?.count ?? 0 }} · 头像 {{ stats.pinned.avatars?.count ?? 0 }} · 表情 {{ stats.pinned.stickers?.count ?? 0 }}
         </div>
       </NCard>
 
@@ -499,6 +700,127 @@ onMounted(() => void refreshAll())
                     </template>
                     确认删除素材 {{ item.slug }}？
                   </NPopconfirm>
+                </div>
+              </div>
+            </div>
+          </div>
+        </NTabPane>
+
+        <!-- 表情包 -->
+        <NTabPane name="stickers" :tab="`表情包 (${stickerCounts.active ?? 0})`">
+          <div class="toolbar">
+            <NSelect
+              v-model:value="stickerStatusFilter"
+              :options="stickerStatusOptions"
+              size="small"
+              style="width: 150px"
+            />
+            <NSelect
+              v-model:value="stickerScopeFilter"
+              :options="stickerScopeFilterOptions"
+              size="small"
+              style="width: 130px"
+            />
+            <NInput
+              v-model:value="stickerQuery"
+              size="small"
+              clearable
+              placeholder="搜索用途、文字或别名..."
+              style="max-width: 240px"
+              @keyup.enter="loadStickers"
+            />
+            <NButton size="small" @click="loadStickers">搜索</NButton>
+            <div class="spacer" />
+            <NButton size="small" type="primary" @click="openCreateSticker()">
+              <template #icon><Upload :size="14" /></template>
+              上传表情
+            </NButton>
+          </div>
+
+          <NEmpty v-if="!stickersLoading && !stickers.length" description="暂无表情包" style="padding: 36px 0" />
+
+          <div v-else class="asset-grid">
+            <div v-for="s in stickers" :key="s.id" class="asset-card">
+              <div class="asset-thumb">
+                <NImage
+                  v-if="s.file_id"
+                  :src="`/api/files/${s.file_id}`"
+                  object-fit="contain"
+                  width="100%"
+                  height="150"
+                />
+                <div v-else class="gen-placeholder">文件已清理</div>
+              </div>
+              <div class="asset-body">
+                <div class="asset-head">
+                  <code class="asset-slug">#s{{ s.id }}</code>
+                  <NSpace :size="4">
+                    <NTag v-if="s.animated" size="tiny" :bordered="false" type="warning">动图</NTag>
+                    <NTag size="tiny" :bordered="false" :type="s.scope_type === 'global' ? 'info' : 'default'">
+                      {{ s.scope_type === 'global' ? '全局' : `群#${s.scope_id}` }}
+                    </NTag>
+                  </NSpace>
+                </div>
+                <div class="asset-title">{{ s.usage || '（未标注用途）' }}</div>
+                <div v-if="s.image_text" class="asset-desc">「{{ s.image_text }}」</div>
+                <div v-else-if="s.description" class="asset-desc">{{ s.description }}</div>
+                <div class="asset-foot">
+                  <NText depth="3" class="meta-text">
+                    发送 {{ s.send_count }} · 目击 {{ s.sighting_count }}
+                  </NText>
+                  <NSpace :size="2">
+                    <NButton
+                      v-if="s.status === 'candidate'"
+                      size="tiny"
+                      quaternary
+                      type="primary"
+                      title="立即收录"
+                      @click="promoteSticker(s)"
+                    >
+                      <template #icon><CheckCircle2 :size="13" /></template>
+                    </NButton>
+                    <NButton
+                      v-if="s.status === 'active' || s.status === 'candidate'"
+                      size="tiny"
+                      quaternary
+                      title="编辑"
+                      @click="openEditSticker(s)"
+                    >
+                      <template #icon><Pencil :size="13" /></template>
+                    </NButton>
+                    <NButton
+                      v-if="(s.status === 'deleted' || s.status === 'blocked') && s.file_id"
+                      size="tiny"
+                      quaternary
+                      type="success"
+                      title="恢复"
+                      @click="restoreSticker(s.id)"
+                    >
+                      <template #icon><RotateCcw :size="13" /></template>
+                    </NButton>
+                    <NPopconfirm
+                      v-if="s.status === 'active'"
+                      @positive-click="deleteSticker(s.id, false)"
+                    >
+                      <template #trigger>
+                        <NButton size="tiny" quaternary title="删除（7天内可恢复）">
+                          <template #icon><Trash2 :size="13" /></template>
+                        </NButton>
+                      </template>
+                      移入已删除？（7 天内可恢复）
+                    </NPopconfirm>
+                    <NPopconfirm
+                      v-if="s.status !== 'blocked'"
+                      @positive-click="deleteSticker(s.id, true)"
+                    >
+                      <template #trigger>
+                        <NButton size="tiny" quaternary type="error" title="永久屏蔽">
+                          <template #icon><Ban :size="13" /></template>
+                        </NButton>
+                      </template>
+                      永久屏蔽此图？（不再自动收录）
+                    </NPopconfirm>
+                  </NSpace>
                 </div>
               </div>
             </div>
@@ -582,6 +904,15 @@ onMounted(() => void refreshAll())
                   >
                     <template #icon><BookmarkPlus :size="13" /></template>
                     存为素材
+                  </NButton>
+                  <NButton
+                    v-if="g.file_id"
+                    size="tiny"
+                    quaternary
+                    @click="openCreateSticker(g.file_id)"
+                  >
+                    <template #icon><SmilePlus :size="13" /></template>
+                    收为表情
                   </NButton>
                 </NSpace>
               </div>
@@ -672,6 +1003,15 @@ onMounted(() => void refreshAll())
                         <template #icon><BookmarkPlus :size="13" /></template>
                         存为素材
                       </NButton>
+                      <NButton
+                        v-if="f.kind === 'image'"
+                        size="tiny"
+                        quaternary
+                        @click="openCreateSticker(f.id)"
+                      >
+                        <template #icon><SmilePlus :size="13" /></template>
+                        收为表情
+                      </NButton>
                     </NSpace>
                   </td>
                 </tr>
@@ -735,6 +1075,68 @@ onMounted(() => void refreshAll())
         <div class="modal-actions">
           <NButton @click="assetModalOpen = false">取消</NButton>
           <NButton type="primary" :loading="assetSaving" @click="submitAsset">保存</NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- 新建 / 编辑表情包弹窗 -->
+    <NModal
+      v-model:show="stickerModalOpen"
+      preset="card"
+      :title="editingStickerId !== null ? `编辑表情包 #s${editingStickerId}` : '添加表情包'"
+      style="width: min(520px, 94vw)"
+    >
+      <div class="modal-form">
+        <template v-if="editingStickerId === null">
+          <label class="field">
+            <span>选择图片文件（与下方 file_id 二选一）</span>
+            <input type="file" accept="image/*" @change="onStickerFileChange" />
+          </label>
+          <label class="field">
+            <span>或绑定已有 file_id</span>
+            <NInput v-model:value="stickerForm.file_id" placeholder="例如 123" />
+          </label>
+        </template>
+
+        <label class="field">
+          <span>用途 / 情绪标签（留空上传时由 VLM 自动识别）</span>
+          <NInput v-model:value="stickerForm.usage" placeholder="如 无语翻白眼 / 开心贴贴 / 催更" />
+        </label>
+
+        <label class="field">
+          <span>图上文字</span>
+          <NInput v-model:value="stickerForm.image_text" placeholder="图中文字内容（可选）" />
+        </label>
+
+        <label class="field">
+          <span>近义检索词（逗号分隔）</span>
+          <NInput v-model:value="stickerForm.aliases" placeholder="如 汗颜, 沉默, 绷不住" />
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>可见范围</span>
+            <NSelect v-model:value="stickerForm.scope_type" :options="stickerScopeOptions" />
+          </label>
+          <label v-if="stickerForm.scope_type === 'conversation'" class="field">
+            <span>限定会话 ID</span>
+            <NInput v-model:value="stickerForm.scope_id" placeholder="内部会话 ID" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>画面描述（可选）</span>
+          <NInput
+            v-model:value="stickerForm.description"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="补充画面特征..."
+          />
+        </label>
+
+        <div class="modal-actions">
+          <NButton @click="stickerModalOpen = false">取消</NButton>
+          <NButton type="primary" :loading="stickerSaving" @click="submitSticker">保存</NButton>
         </div>
       </div>
     </NModal>

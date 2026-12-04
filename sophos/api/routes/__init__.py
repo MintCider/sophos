@@ -10,6 +10,7 @@ from sophos.api.routes.prompts import routes as prompt_routes
 from sophos.api.routes.providers import routes as provider_routes
 from sophos.api.routes.search_providers import routes as search_provider_routes
 from sophos.api.routes.stats import routes as stats_routes
+from sophos.api.routes.stickers import routes as sticker_routes
 from sophos.api.routes.tools import routes as tools_routes
 from sophos.api.routes.workflows import routes as workflow_routes
 
@@ -25,6 +26,7 @@ def setup_routes(app, cors):
     app.router.add_routes(provider_routes)
     app.router.add_routes(search_provider_routes)
     app.router.add_routes(stats_routes)
+    app.router.add_routes(sticker_routes)
     app.router.add_routes(tools_routes)
     app.router.add_routes(workflow_routes)
     for route in list(app.router.routes()):

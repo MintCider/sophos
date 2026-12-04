@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -245,6 +245,55 @@ CREATE TABLE avatars (
     first_seen_at   TIMESTAMPTZ     NOT NULL DEFAULT now(),
     last_checked_at TIMESTAMPTZ     NOT NULL DEFAULT now(),
     is_current      BOOLEAN         NOT NULL DEFAULT true
+);
+"""
+
+_CREATE_STICKERS_TABLE = """\
+CREATE TABLE stickers (
+    id              BIGSERIAL       PRIMARY KEY,
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
+    phash           TEXT            NOT NULL,
+    animated        BOOLEAN         NOT NULL DEFAULT false,
+    width           INTEGER,
+    height          INTEGER,
+    status          TEXT            NOT NULL CHECK (status IN ('candidate', 'active', 'deleted', 'blocked')),
+    source          TEXT            NOT NULL CHECK (source IN ('auto', 'model', 'generated', 'webui')),
+    scope_type      VARCHAR(16)     NOT NULL DEFAULT 'global'
+        CHECK (scope_type IN ('global', 'conversation')),
+    scope_id        BIGINT          NOT NULL DEFAULT 0,
+    usage           TEXT            NOT NULL DEFAULT '',
+    image_text      TEXT            NOT NULL DEFAULT '',
+    description     TEXT            NOT NULL DEFAULT '',
+    aliases         TEXT[]          NOT NULL DEFAULT '{}',
+    embedding       vector,
+    send_count      INTEGER         NOT NULL DEFAULT 0,
+    last_sent_at    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    deleted_at      TIMESTAMPTZ
+);
+"""
+
+_CREATE_STICKER_VARIANTS_TABLE = """\
+CREATE TABLE sticker_variants (
+    sha256          BYTEA           PRIMARY KEY CHECK (length(sha256) = 32),
+    md5             BYTEA           NOT NULL CHECK (length(md5) = 16),
+    sticker_id      BIGINT          NOT NULL REFERENCES stickers(id) ON DELETE CASCADE,
+    phash           TEXT            NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_STICKER_SIGHTINGS_TABLE = """\
+CREATE TABLE sticker_sightings (
+    id                 BIGSERIAL    PRIMARY KEY,
+    sticker_id         BIGINT       NOT NULL REFERENCES stickers(id) ON DELETE CASCADE,
+    conversation_id    BIGINT       NOT NULL,
+    sender_identity_id BIGINT,
+    message_id         BIGINT,
+    seen_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 """
 
@@ -689,6 +738,36 @@ _CREATE_INDEXES = [
     WHERE file_id IS NOT NULL;
     """,
     """\
+    CREATE INDEX idx_stickers_status_scope
+    ON stickers (status, scope_type, scope_id);
+    """,
+    """\
+    CREATE INDEX idx_stickers_file
+    ON stickers (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_stickers_deleted_at
+    ON stickers (deleted_at)
+    WHERE deleted_at IS NOT NULL AND file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_sticker_variants_md5
+    ON sticker_variants (md5);
+    """,
+    """\
+    CREATE INDEX idx_sticker_variants_sticker
+    ON sticker_variants (sticker_id);
+    """,
+    """\
+    CREATE INDEX idx_sticker_sightings_conv_time
+    ON sticker_sightings (conversation_id, seen_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_sticker_sightings_sticker
+    ON sticker_sightings (sticker_id, seen_at DESC);
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -750,6 +829,9 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_ATTACHMENTS_TABLE,
                 _CREATE_IMAGE_ASSETS_TABLE,
                 _CREATE_AVATARS_TABLE,
+                _CREATE_STICKERS_TABLE,
+                _CREATE_STICKER_VARIANTS_TABLE,
+                _CREATE_STICKER_SIGHTINGS_TABLE,
                 _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,

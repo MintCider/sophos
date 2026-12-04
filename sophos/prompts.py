@@ -110,6 +110,7 @@ _DEFAULT_COLLECTOR = """\
 - web_fetch：读取指定网页的正文。
 - view_image：查看本地 file_id 或网络图片并返回图片描述。
 - view_avatar：查看用户或群聊头像（返回 file_id、画面描述及近期更换记录）。
+- search_stickers：按情绪、台词或画面关键词搜索可用表情包。
 - list_image_assets：列出长期保存的参考图片素材（人设图、画风、蒙版等）及其 file_id。
 - check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
@@ -167,6 +168,17 @@ _DEFAULT_VISION_AVATAR = (
     "这是一个聊天用户或群聊的头像。"
     "请用简练的中文描述画面主体、风格、显著特征与整体氛围；如果有文字，请转录文字内容。"
     "只输出描述本身，不要做多余解释或延伸。"
+)
+
+_DEFAULT_VISION_STICKER_ANNOTATE = (
+    "这是一张聊天表情包（如果是多帧网格图，说明原图是动图/GIF）。"
+    "请只输出一个 JSON 对象，不要输出任何额外解释或 markdown，字段如下：\n"
+    '{"usage": "简短适用情绪或使用语境，4~20字，如 无语翻白眼 / 开心贴贴 / 催更", '
+    '"image_text": "图中出现的完整文字，无文字则为空字符串", '
+    '"description": "简短描述画面内容与神态，20~80字", '
+    '"aliases": ["2~5个同义情绪词或检索关键词"], '
+    '"safe": true}'
+    "\n仅当图片包含色情露骨、血腥暴力、仇恨极端或明显违规内容时才将 safe 设为 false。"
 )
 
 GROUP_LABELS: dict[str, str] = {
@@ -238,6 +250,13 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         group="vision",
         description="按需解读用户或群聊头像时的 system prompt。",
         default=_DEFAULT_VISION_AVATAR,
+    ),
+    PromptSpec(
+        key="vision.sticker_annotate",
+        title="表情包标注",
+        group="vision",
+        description="表情包晋升入库时结构化生成用途、文字、别名与安全判定的 system prompt。",
+        default=_DEFAULT_VISION_STICKER_ANNOTATE,
     ),
 )
 
