@@ -57,8 +57,11 @@ interface PolicyItem {
 interface UserItem {
   user_id: number
   display_name: string
+  nickname: string
+  card: string
+  cards: Record<string, string>
   roles: string[]
-  identities: Array<{ platform: string; display_name: string }>
+  identities: Array<{ platform: string; display_name: string; nickname?: string; card?: string }>
 }
 
 interface ConversationItem {
@@ -147,12 +150,34 @@ const availableToolOptions = computed(() => (
   availableTools.value.map(name => ({ label: name, value: name }))
 ))
 
-const userOptions = computed(() => users.value.map(user => ({
-  value: user.user_id,
-  label: `${user.display_name || '未命名用户'} (#${user.user_id})${user.roles.includes('master') ? ' [Master]' : ''}`,
-  avatarId: user.user_id,
-  avatarName: user.display_name || `用户${user.user_id}`,
-})))
+function formatUserName(user: UserItem, scopeType?: string, scopeId?: number | string) {
+  const nickname = (user.nickname || '').trim()
+  const scopedKey = scopeType === 'conversation' && scopeId ? String(scopeId) : ''
+  const hasScopedCard = Boolean(scopedKey && user.cards && Object.prototype.hasOwnProperty.call(user.cards, scopedKey))
+  const fallbackCard = (user.card || '').trim()
+    || Object.values(user.cards || {}).find(v => Boolean(v && v.trim()))?.trim()
+    || ''
+  const card = (hasScopedCard ? user.cards[scopedKey] : fallbackCard).trim()
+  if (nickname && card && nickname !== card) {
+    return `${nickname}·${card}`
+  }
+  return nickname || card || user.display_name || '未命名用户'
+}
+
+function buildUserOptions(scopeType?: string, scopeId?: number | string) {
+  return users.value.map(user => {
+    const formatted = formatUserName(user, scopeType, scopeId)
+    return {
+      value: user.user_id,
+      label: `${formatted} (#${user.user_id})${user.roles.includes('master') ? ' [Master]' : ''}`,
+      avatarId: user.user_id,
+      avatarName: formatted,
+    }
+  })
+}
+
+const grantUserOptions = computed(() => buildUserOptions(grantForm.scope_type, grantForm.scope_id))
+const policyUserOptions = computed(() => buildUserOptions(policyForm.scope_type, policyForm.scope_id))
 
 const conversationOptions = computed(() => conversations.value.map(conversation => ({
   value: String(conversation.conversation_id),
@@ -169,9 +194,9 @@ function conversationName(conversationId: number) {
   return conversation?.display_name || conversation?.kind || `#${conversationId}`
 }
 
-function userName(userId: number) {
+function userName(userId: number, scopeType?: string, scopeId?: number) {
   const user = users.value.find(item => item.user_id === userId)
-  return user?.display_name || `用户${userId}`
+  return user ? formatUserName(user, scopeType, scopeId) : `用户${userId}`
 }
 
 function conversationLabel(conversationId: number) {
@@ -181,9 +206,9 @@ function conversationLabel(conversationId: number) {
     : `#${conversationId}`
 }
 
-function userLabel(userId: number) {
+function userLabel(userId: number, scopeType?: string, scopeId?: number) {
   const user = users.value.find(item => item.user_id === userId)
-  return user ? `${user.display_name || '未命名用户'} (#${userId})` : `#${userId}`
+  return user ? `${formatUserName(user, scopeType, scopeId)} (#${userId})` : `#${userId}`
 }
 
 function toolOptionsFor(scope: ScopeItem) {
@@ -242,9 +267,11 @@ async function loadAvailableTools() {
   }
 }
 
-async function loadUsers() {
+async function loadUsers(refresh = false) {
   try {
-    const { data } = await api.get('/permissions/users')
+    const { data } = await api.get('/permissions/users', {
+      params: refresh ? { refresh: '1' } : undefined,
+    })
     users.value = data.users
   } catch (e: any) {
     message.error(errorText(e, '加载统一用户失败'))
@@ -609,7 +636,7 @@ onMounted(() => {
       <NTabPane name="grants" tab="用户授权">
         <div class="tab-header">
           <NText depth="3">{{ grants.length }} 条授权</NText>
-          <NButton type="primary" size="small" @click="resetGrantForm(); addGrantOpen = true">
+          <NButton type="primary" size="small" @click="resetGrantForm(); addGrantOpen = true; void loadUsers(true)">
             <template #icon><Plus :size="16" /></template>
             添加
           </NButton>
@@ -622,8 +649,8 @@ onMounted(() => {
             class="grant-row glass-panel-heavy"
           >
             <div class="grant-info">
-              <SubjectAvatar type="user" :id="g.user_id" :name="userName(g.user_id)" :size="26" />
-              <span class="grant-user">{{ userLabel(g.user_id) }}</span>
+              <SubjectAvatar type="user" :id="g.user_id" :name="userName(g.user_id, g.scope_type, g.scope_id)" :size="26" />
+              <span class="grant-user">{{ userLabel(g.user_id, g.scope_type, g.scope_id) }}</span>
               <NTag
                 v-if="g.scope_type === 'global'"
                 size="small" round :bordered="false"
@@ -662,7 +689,7 @@ onMounted(() => {
       <NTabPane name="policies" tab="用户策略">
         <div class="tab-header">
           <NText depth="3">{{ policies.length }} 条策略</NText>
-          <NButton type="primary" size="small" @click="resetPolicyForm(); addPolicyOpen = true">
+          <NButton type="primary" size="small" @click="resetPolicyForm(); addPolicyOpen = true; void loadUsers(true)">
             <template #icon><Plus :size="16" /></template>
             添加
           </NButton>
@@ -676,8 +703,8 @@ onMounted(() => {
           >
             <div class="perm-card__top">
               <div class="perm-card__info">
-                <SubjectAvatar type="user" :id="p.user_id" :name="userName(p.user_id)" :size="28" />
-                <span class="policy-user">{{ userLabel(p.user_id) }}</span>
+                <SubjectAvatar type="user" :id="p.user_id" :name="userName(p.user_id, p.scope_type, p.scope_id)" :size="28" />
+                <span class="policy-user">{{ userLabel(p.user_id, p.scope_type, p.scope_id) }}</span>
                 <NTag
                   v-if="p.scope_type === 'global'"
                   size="small" round :bordered="false"
@@ -787,7 +814,7 @@ onMounted(() => {
             <span>统一用户</span>
             <NSelect
               v-model:value="grantForm.user_id"
-              :options="userOptions"
+              :options="grantUserOptions"
               :render-label="renderUserOption"
               filterable
               placeholder="选择用户"
@@ -829,7 +856,7 @@ onMounted(() => {
             <span>统一用户</span>
             <NSelect
               v-model:value="policyForm.user_id"
-              :options="userOptions"
+              :options="policyUserOptions"
               :render-label="renderUserOption"
               filterable
               placeholder="选择用户"

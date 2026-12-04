@@ -10,6 +10,33 @@ import asyncpg
 from sophos.platform import ConversationKind, ConversationRef, IdentityRef
 
 
+def _merge_identity_metadata(
+    existing: dict[str, Any],
+    incoming: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    """Merge incoming identity metadata (including nested ``cards`` map) and report if anything changed."""
+    if not incoming:
+        return existing, False
+    merged = dict(existing)
+    changed = False
+    for key, value in incoming.items():
+        if key == "cards" and isinstance(value, dict):
+            prev_cards = merged.get("cards")
+            next_cards = dict(prev_cards) if isinstance(prev_cards, dict) else {}
+            cards_changed = False
+            for ck, cv in value.items():
+                if next_cards.get(ck) != cv:
+                    next_cards[ck] = cv
+                    cards_changed = True
+            if cards_changed:
+                merged["cards"] = next_cards
+                changed = True
+        elif merged.get(key) != value:
+            merged[key] = value
+            changed = True
+    return merged, changed
+
+
 class PlatformStore:
     def __init__(self, pool: asyncpg.Pool):
         self._pool = pool
@@ -29,7 +56,8 @@ class PlatformStore:
             row = await conn.fetchrow(
                 """
                 SELECT i.id AS identity_id, i.user_id, i.platform, i.identity_namespace,
-                       i.external_user_id, COALESCE(NULLIF(i.display_name, ''), u.display_name) AS display_name
+                       i.external_user_id, i.display_name AS identity_display_name,
+                       u.display_name AS user_display_name, i.metadata AS identity_metadata
                 FROM user_identities i
                 JOIN users u ON u.id = i.user_id
                 WHERE i.platform = $1 AND i.identity_namespace = $2 AND i.external_user_id = $3
@@ -39,18 +67,38 @@ class PlatformStore:
                 external_user_id,
             )
             if row:
-                if display_name and display_name != row["display_name"]:
+                raw_meta = row["identity_metadata"]
+                existing_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
+                merged_meta, meta_changed = _merge_identity_metadata(existing_meta, metadata)
+                next_name = display_name or row["identity_display_name"] or row["user_display_name"] or ""
+                identity_name_changed = bool(display_name and display_name != row["identity_display_name"])
+                user_name_changed = bool(display_name and display_name != row["user_display_name"])
+
+                if identity_name_changed or meta_changed:
                     await conn.execute(
                         """
-                        UPDATE user_identities SET display_name = $2, metadata = metadata || $3::jsonb,
-                                                   updated_at = now()
+                        UPDATE user_identities
+                        SET display_name = $2, metadata = $3::jsonb, updated_at = now()
                         WHERE id = $1
                         """,
                         row["identity_id"],
-                        display_name,
-                        json.dumps(metadata or {}, ensure_ascii=False),
+                        next_name,
+                        json.dumps(merged_meta, ensure_ascii=False),
                     )
-                return IdentityRef(**dict(row))
+                if user_name_changed:
+                    await conn.execute(
+                        "UPDATE users SET display_name = $2, updated_at = now() WHERE id = $1",
+                        row["user_id"],
+                        next_name,
+                    )
+                return IdentityRef(
+                    identity_id=row["identity_id"],
+                    user_id=row["user_id"],
+                    platform=row["platform"],
+                    identity_namespace=row["identity_namespace"],
+                    external_user_id=row["external_user_id"],
+                    display_name=next_name,
+                )
 
             # Serialize first observation of the same external identity without a global lock.
             await conn.execute(
@@ -98,6 +146,67 @@ class PlatformStore:
                 external_user_id=external_user_id,
                 display_name=display_name,
             )
+
+    async def sync_existing_identities(
+        self,
+        *,
+        platform: str,
+        identity_namespace: str,
+        profiles: list[dict[str, Any]],
+    ) -> int:
+        """Update display_name/nickname/card for already-known identities without creating new users."""
+        if not profiles:
+            return 0
+        by_ext = {str(p["external_user_id"]): p for p in profiles if p.get("external_user_id")}
+        if not by_ext:
+            return 0
+        updated = 0
+        async with self._pool.acquire() as conn, conn.transaction():
+            rows = await conn.fetch(
+                """
+                SELECT i.id AS identity_id, i.user_id, i.external_user_id,
+                       i.display_name AS identity_display_name,
+                       u.display_name AS user_display_name,
+                       i.metadata AS identity_metadata
+                FROM user_identities i
+                JOIN users u ON u.id = i.user_id
+                WHERE i.platform = $1
+                  AND i.identity_namespace = $2
+                  AND i.external_user_id = ANY($3::text[])
+                """,
+                platform,
+                identity_namespace,
+                list(by_ext.keys()),
+            )
+            for row in rows:
+                profile = by_ext[str(row["external_user_id"])]
+                display_name = str(profile.get("display_name") or "").strip()
+                incoming_meta = profile.get("metadata") if isinstance(profile.get("metadata"), dict) else None
+                raw_meta = row["identity_metadata"]
+                existing_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
+                merged_meta, meta_changed = _merge_identity_metadata(existing_meta, incoming_meta)
+                next_name = display_name or row["identity_display_name"] or row["user_display_name"] or ""
+                identity_changed = bool(display_name and display_name != row["identity_display_name"])
+                user_changed = bool(display_name and display_name != row["user_display_name"])
+                if identity_changed or meta_changed:
+                    await conn.execute(
+                        """
+                        UPDATE user_identities
+                        SET display_name = $2, metadata = $3::jsonb, updated_at = now()
+                        WHERE id = $1
+                        """,
+                        row["identity_id"],
+                        next_name,
+                        json.dumps(merged_meta, ensure_ascii=False),
+                    )
+                    updated += 1
+                if user_changed:
+                    await conn.execute(
+                        "UPDATE users SET display_name = $2, updated_at = now() WHERE id = $1",
+                        row["user_id"],
+                        next_name,
+                    )
+        return updated
 
     async def ensure_account_binding(
         self,

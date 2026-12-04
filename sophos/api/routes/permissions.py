@@ -1,13 +1,23 @@
 """权限管理 API。"""
 
+import asyncio
+import json
+import logging
 import math
+import time
 
 import asyncpg
 from aiohttp import web
 
 from sophos import permission, user_policy
+from sophos.platform import Capability, ConversationKind, ConversationRef
 
+logger = logging.getLogger(__name__)
 routes = web.RouteTableDef()
+
+_USER_PROFILE_SYNC_COOLDOWN_SECONDS = 15.0
+_USER_PROFILE_SYNC_TIMEOUT_SECONDS = 2.5
+_last_user_profile_sync: float = 0.0
 
 _SESSION_SCOPE_TYPES = frozenset({"conversation"})
 _ALL_SCOPE_TYPES = _SESSION_SCOPE_TYPES | {"global"}
@@ -69,19 +79,77 @@ async def _require_scope_reference(pool: asyncpg.Pool, scope_type: str, scope_id
         raise web.HTTPBadRequest(reason=f"内部会话不存在: {scope_id}")
 
 
-@routes.get("/api/permissions/users")
-async def list_users(request: web.Request) -> web.Response:
-    """List unified users with platform identity labels for permission management."""
+async def _sync_user_profiles_from_adapters(request: web.Request, *, force: bool = False) -> None:
+    """Refresh nickname/card for existing users from live group member lists."""
+    global _last_user_profile_sync  # noqa: PLW0603
+    router = request.app.get("adapter_router")
+    if router is None:
+        return
+    now = time.monotonic()
+    if not force and now - _last_user_profile_sync < _USER_PROFILE_SYNC_COOLDOWN_SECONDS:
+        return
+    _last_user_profile_sync = now
+
     pool: asyncpg.Pool = request.app["pool"]
     rows = await pool.fetch(
         """
-        SELECT u.id AS user_id, u.display_name,
+        SELECT id, account_id, kind, external_conversation_id, parent_conversation_id, display_name
+        FROM conversations
+        WHERE kind = 'group'
+        ORDER BY updated_at DESC, id DESC
+        """
+    )
+    tasks = []
+    for row in rows:
+        try:
+            adapter = router.for_account(int(row["account_id"]), Capability.MEMBER_LIST)
+        except Exception:
+            continue
+        sync_fn = getattr(adapter, "sync_known_group_members", None)
+        if not callable(sync_fn):
+            continue
+        conv = ConversationRef(
+            conversation_id=int(row["id"]),
+            account_id=int(row["account_id"]),
+            kind=ConversationKind(row["kind"]),
+            external_conversation_id=str(row["external_conversation_id"]),
+            parent_conversation_id=row["parent_conversation_id"],
+            display_name=str(row["display_name"] or ""),
+        )
+        tasks.append(sync_fn(conv))
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=_USER_PROFILE_SYNC_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        logger.debug("Live user profile sync timed out after %.1fs", _USER_PROFILE_SYNC_TIMEOUT_SECONDS)
+
+
+@routes.get("/api/permissions/users")
+async def list_users(request: web.Request) -> web.Response:
+    """List unified users with platform identity labels for permission management."""
+    force_refresh = request.query.get("refresh", "").lower() in {"1", "true", "yes"}
+    await _sync_user_profiles_from_adapters(request, force=force_refresh)
+
+    pool: asyncpg.Pool = request.app["pool"]
+    rows = await pool.fetch(
+        """
+        SELECT u.id AS user_id,
+               COALESCE(NULLIF(latest_i.display_name, ''), u.display_name) AS display_name,
+               COALESCE(latest_i.metadata->>'nickname', '') AS nickname,
+               COALESCE(latest_i.metadata->>'card', '') AS card,
+               COALESCE(latest_i.metadata->'cards', '{}'::jsonb) AS cards,
                COALESCE((
                    SELECT jsonb_agg(jsonb_build_object(
                        'identity_id', i.id,
                        'platform', i.platform,
                        'identity_namespace', i.identity_namespace,
                        'display_name', i.display_name,
+                       'nickname', COALESCE(i.metadata->>'nickname', ''),
+                       'card', COALESCE(i.metadata->>'card', ''),
                        'verified_at', i.verified_at
                    ) ORDER BY i.id)
                    FROM user_identities i WHERE i.user_id = u.id
@@ -91,10 +159,25 @@ async def list_users(request: web.Request) -> web.Response:
                    FROM user_roles r WHERE r.user_id = u.id
                ), '{}') AS roles
         FROM users u
+        LEFT JOIN LATERAL (
+            SELECT i.display_name, i.metadata
+            FROM user_identities i
+            WHERE i.user_id = u.id
+            ORDER BY i.updated_at DESC, i.id ASC
+            LIMIT 1
+        ) latest_i ON TRUE
         ORDER BY u.id
         """
     )
-    return web.json_response({"users": [dict(row) for row in rows]})
+    users = []
+    for row in rows:
+        item = dict(row)
+        if isinstance(item.get("cards"), str):
+            item["cards"] = json.loads(item["cards"])
+        if isinstance(item.get("identities"), str):
+            item["identities"] = json.loads(item["identities"])
+        users.append(item)
+    return web.json_response({"users": users})
 
 
 @routes.get("/api/permissions/conversations")

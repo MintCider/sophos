@@ -142,14 +142,6 @@ class OneBot11Adapter:
             return None
 
         sender_data = event.get("sender") or {}
-        display_name = str(sender_data.get("card") or sender_data.get("nickname") or "")
-        sender = await self.platform_store.resolve_identity(
-            platform="qq",
-            identity_namespace="global",
-            external_user_id=sender_external_id,
-            display_name=display_name,
-            metadata={"nickname": sender_data.get("nickname", ""), "card": sender_data.get("card", "")},
-        )
         # A group temp session is a direct conversation scoped under its source group;
         # replying requires that group's ID.
         parent_conversation_id = None
@@ -167,6 +159,22 @@ class OneBot11Adapter:
             external_conversation_id=external_conversation_id,
             parent_conversation_id=parent_conversation_id,
             display_name=conversation_name,
+        )
+        nickname = str(sender_data.get("nickname") or "").strip()
+        card = str(sender_data.get("card") or "").strip()
+        display_name = card or nickname
+        sender_meta: dict[str, Any] = {}
+        if nickname:
+            sender_meta["nickname"] = nickname
+        if kind == ConversationKind.GROUP:
+            sender_meta["card"] = card
+            sender_meta["cards"] = {str(conversation.conversation_id): card}
+        sender = await self.platform_store.resolve_identity(
+            platform="qq",
+            identity_namespace="global",
+            external_user_id=sender_external_id,
+            display_name=display_name,
+            metadata=sender_meta,
         )
         raw_segments = event.get("message") if isinstance(event.get("message"), list) else []
         segments = await self._normalize_segments(raw_segments)
@@ -359,7 +367,7 @@ class OneBot11Adapter:
         rows: Any = await self.api.call("get_group_member_list", {"group_id": self._group_id(conversation)})
         members: list[MemberInfo] = []
         for row in rows if isinstance(rows, list) else rows.get("members", []):
-            member = await self._member_from_row(row)
+            member = await self._member_from_row(row, conversation_id=conversation.conversation_id)
             if member is not None:
                 members.append(member)
         return members
@@ -369,10 +377,44 @@ class OneBot11Adapter:
             "get_group_member_info",
             {**await self._member_params(conversation, user_id), "no_cache": True},
         )
-        member = await self._member_from_row(row)
+        member = await self._member_from_row(row, conversation_id=conversation.conversation_id)
         if member is None:
             raise ValueError(f"用户 {user_id} 不在该群中")
         return member
+
+    async def sync_known_group_members(self, conversation: ConversationRef) -> int:
+        """Refresh nickname/card for already-known users in a group without creating new users."""
+        rows: Any = await self.api.call(
+            "get_group_member_list",
+            {"group_id": self._group_id(conversation), "no_cache": True},
+        )
+        items = rows if isinstance(rows, list) else rows.get("members", [])
+        profiles: list[dict[str, Any]] = []
+        for row in items:
+            ext_id = str(row.get("user_id") or "")
+            if not ext_id:
+                continue
+            nickname = str(row.get("nickname") or "").strip()
+            card = str(row.get("card") or "").strip()
+            meta: dict[str, Any] = {
+                "cards": {str(conversation.conversation_id): card},
+            }
+            if card:
+                meta["card"] = card
+            if nickname:
+                meta["nickname"] = nickname
+            profiles.append(
+                {
+                    "external_user_id": ext_id,
+                    "display_name": card or nickname,
+                    "metadata": meta,
+                }
+            )
+        return await self.platform_store.sync_existing_identities(
+            platform="qq",
+            identity_namespace="global",
+            profiles=profiles,
+        )
 
     async def kick_member(
         self, conversation: ConversationRef, user_id: int, *, block: bool = False, reason: str | None = None
@@ -440,18 +482,28 @@ class OneBot11Adapter:
             raise ValueError(f"用户 {user_id} 没有 QQ 身份")
         return {"group_id": group_id, "user_id": self._coerce_id(identity.external_user_id)}
 
-    async def _member_from_row(self, row: dict[str, Any]) -> MemberInfo | None:
+    async def _member_from_row(
+        self,
+        row: dict[str, Any],
+        *,
+        conversation_id: int | None = None,
+    ) -> MemberInfo | None:
         external_user_id = str(row.get("user_id") or "")
         if not external_user_id:
             return None
-        nickname = str(row.get("nickname") or "")
-        card = str(row.get("card") or "")
+        nickname = str(row.get("nickname") or "").strip()
+        card = str(row.get("card") or "").strip()
+        meta: dict[str, Any] = {"card": card}
+        if nickname:
+            meta["nickname"] = nickname
+        if conversation_id is not None:
+            meta["cards"] = {str(conversation_id): card}
         identity = await self.platform_store.resolve_identity(
             platform="qq",
             identity_namespace="global",
             external_user_id=external_user_id,
             display_name=card or nickname,
-            metadata={"nickname": nickname, "card": card},
+            metadata=meta,
         )
         role = str(row.get("role") or "member")
         return MemberInfo(
