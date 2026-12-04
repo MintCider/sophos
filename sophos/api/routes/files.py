@@ -23,6 +23,59 @@ def _require_file_store(request: web.Request) -> FileStore:
     return store
 
 
+def _serialize_file(row: Any) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "sha256": bytes(row["sha256"]).hex(),
+        "md5": bytes(row["md5"]).hex(),
+        "size_bytes": int(row["size_bytes"]),
+        "kind": row["kind"],
+        "mime_type": row["mime_type"],
+        "width": row["width"],
+        "height": row["height"],
+        "frame_count": row["frame_count"],
+        "has_alpha": row["has_alpha"],
+        "stored": bool(row["stored"]),
+        "pinned": bool(row.get("pinned", False)),
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "last_used_at": row["last_used_at"].isoformat() if row["last_used_at"] else None,
+    }
+
+
+@routes.get("/api/files")
+async def list_files(request: web.Request) -> web.Response:
+    pool: asyncpg.Pool = request.app["pool"]
+    try:
+        limit = max(1, min(int(request.query.get("limit", "60")), 200))
+    except ValueError:
+        raise web.HTTPBadRequest(reason="invalid limit") from None
+
+    conditions: list[str] = []
+    args: list[Any] = []
+    if kind := request.query.get("kind"):
+        if kind not in {"image", "file"}:
+            raise web.HTTPBadRequest(reason="invalid kind")
+        args.append(kind)
+        conditions.append(f"f.kind = ${len(args)}")
+    if request.query.get("stored_only", "true").lower() in {"1", "true", "yes"}:
+        conditions.append("f.stored = true")
+
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    args.append(limit)
+    rows = await pool.fetch(
+        f"""
+        SELECT f.*,
+               EXISTS (SELECT 1 FROM image_assets a WHERE a.file_id = f.id) AS pinned
+        FROM files f
+        {where}
+        ORDER BY f.last_used_at DESC, f.id DESC
+        LIMIT ${len(args)}
+        """,
+        *args,
+    )
+    return web.json_response({"items": [_serialize_file(row) for row in rows]})
+
+
 @routes.get("/api/files/{id}")
 async def get_file(request: web.Request) -> web.Response:
     store = _require_file_store(request)

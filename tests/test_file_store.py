@@ -150,6 +150,9 @@ class _FakeFilePool:
             return unreferenced
         if q == "SELECT sha256 FROM files WHERE stored = true":
             return [{"sha256": r["sha256"]} for r in self.files.values() if r["stored"]]
+        if "FROM files f" in q and "EXISTS (SELECT 1 FROM image_assets" in q:
+            rows = [dict(r, pinned=False) for r in self.files.values() if "f.stored = true" not in q or r["stored"]]
+            return sorted(rows, key=lambda r: (r["last_used_at"], r["id"]), reverse=True)
         raise AssertionError(f"Unexpected fetch SQL: {q}")
 
     async def fetchval(self, sql: str, *args):
@@ -557,6 +560,10 @@ class FileRoutesTests(unittest.IsolatedAsyncioTestCase):
                     stats = await stats_resp.json()
                     self.assertEqual(stats["stored_count"], 2)
                     self.assertIn("max_bytes", stats["cache"])
+
+                    list_resp = await client.get("/api/files")
+                    self.assertEqual(list_resp.status, 200)
+                    self.assertEqual(len((await list_resp.json())["items"]), 2)
 
                     clean_resp = await client.post("/api/storage/cleanup")
                     self.assertEqual(clean_resp.status, 200)

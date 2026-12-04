@@ -43,6 +43,11 @@ const router = createRouter({
           component: () => import('@/views/ToolsView.vue'),
         },
         {
+          path: 'files',
+          name: 'files',
+          component: () => import('@/views/FilesView.vue'),
+        },
+        {
           path: 'permissions',
           name: 'permissions',
           component: () => import('@/views/PermissionsView.vue'),
