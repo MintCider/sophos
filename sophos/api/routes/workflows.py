@@ -72,7 +72,7 @@ async def _settings_payload(pool) -> dict[str, list[dict[str, Any]]]:
 def _slots_payload(provider_mgr: ProviderManager) -> dict[str, dict[str, str]]:
     info = provider_mgr.current_info()
     slots = {}
-    for slot in ("default", "collector", "vision", "trigger"):
+    for slot in ("default", "collector", "executor", "vision", "trigger"):
         prefix = "" if slot == "default" else f"{slot}_"
         slots[slot] = {
             "alias": info.get(f"{prefix}alias", ""),
@@ -177,6 +177,7 @@ async def put_slot(request: web.Request) -> web.Response:
     switch = {
         "default": provider_mgr.switch,
         "collector": provider_mgr.switch_collector,
+        "executor": provider_mgr.switch_executor,
         "vision": provider_mgr.switch_vision,
         "trigger": provider_mgr.switch_trigger,
     }.get(slot)

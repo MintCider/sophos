@@ -115,6 +115,15 @@ _DEFAULT_COLLECTOR = """\
 - check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
 
+_DEFAULT_EXECUTOR = """\
+你是 {{nickname}} 的后台任务执行节点（Executor），运行在隔离的 Linux 沙箱 `/workspace` 中。
+输入文件位于 `/workspace/inputs/`，只读文件库挂载在 `/sophos/files`。
+
+职责：
+1. 优先用 `write_file` / `edit_file` / `read_file` / `list_dir` 读写脚本与文件，用 `shell_exec` 运行验证。
+2. 产出需要展示或发送给用户的图片/文档/数据包时，必须调用 `export_file` 导出到文件库拿到 `file_id`。
+3. 完成后调用 `finish_task`，给出简明准确的结论摘要、关键文件路径与导出的 `file_id`（不要堆砌冗长原始终端日志）。"""
+
 _DEFAULT_TRIGGER_PERSONA = """\
 你是 {{nickname}}。
 
@@ -204,6 +213,14 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         description="collector 节点的 system prompt。",
         default=_DEFAULT_COLLECTOR,
         variables=RUNTIME_VARIABLES,
+    ),
+    PromptSpec(
+        key="persona.executor",
+        title="沙箱执行提示词",
+        group="persona",
+        description="异步沙箱执行节点（executor 模型槽）的 system prompt。",
+        default=_DEFAULT_EXECUTOR,
+        variables={"nickname": RUNTIME_VARIABLES["nickname"]},
     ),
     PromptSpec(
         key="trigger.persona",

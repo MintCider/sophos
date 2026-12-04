@@ -290,7 +290,14 @@ async def run_cleanup_loop(
                 )
                 await cleanup_messages(pool, msg_max)
                 await cleanup_memories(pool, mem_max)
-                for table in ("llm_usage", "trigger_events", "runtime_errors", "tool_usage"):
+                for table in (
+                    "llm_usage",
+                    "trigger_events",
+                    "runtime_errors",
+                    "tool_usage",
+                    "sandbox_tasks",
+                    "wakeup_events",
+                ):
                     await pool.execute(f"DELETE FROM {table} WHERE created_at < now() - interval '90 days'")
                 if file_store is not None:
                     now = time.monotonic()

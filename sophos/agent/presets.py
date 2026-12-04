@@ -64,6 +64,7 @@ def collector_actor_workflow() -> WorkflowDefinition:
                         "view_image",
                         "view_avatar",
                         "search_stickers",
+                        "check_tasks",
                     ),
                 ),
                 cache=CachePolicy(scope="conversation"),

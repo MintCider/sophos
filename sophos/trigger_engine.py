@@ -104,6 +104,14 @@ class TriggerEngine:
             self._locks[key] = asyncio.Lock()
         return self._locks[key]
 
+    def get_conversation_lock(self, conversation_id: int) -> asyncio.Lock:
+        """Return the shared per-conversation response lock (used by TriggerEngine & WakeupService)."""
+        return self._get_lock(("conversation", conversation_id))
+
+    def try_consume_conversation_bucket(self, conversation_id: int) -> bool:
+        """Attempt to consume 1 rate-limit token for a conversation."""
+        return self._get_bucket(("conversation", conversation_id)).try_consume()
+
     def _get_bucket(self, key: ContextKey) -> TokenBucket:
         cap = float(runtime_config.get("trigger_bucket_capacity", 10))
         refill = float(runtime_config.get("trigger_bucket_refill", 6.0))

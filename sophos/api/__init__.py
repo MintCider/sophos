@@ -12,8 +12,10 @@ from sophos.avatars import AvatarService
 from sophos.file_store import FileStore
 from sophos.llm.provider_manager import ProviderManager
 from sophos.memory.store import MemoryStore
+from sophos.sandbox import ExecutorService
 from sophos.stickers import StickerStore
 from sophos.tools.registry import ToolRegistry
+from sophos.wakeup import WakeupService
 
 
 async def create_app(
@@ -26,6 +28,8 @@ async def create_app(
     file_store: FileStore | None = None,
     avatar_service: AvatarService | None = None,
     sticker_store: StickerStore | None = None,
+    executor_service: ExecutorService | None = None,
+    wakeup_service: WakeupService | None = None,
 ) -> web.Application:
     """创建并配置 aiohttp 应用。"""
     app = web.Application(middlewares=[error_middleware, auth_middleware])
@@ -39,6 +43,8 @@ async def create_app(
     app["file_store"] = file_store
     app["avatar_service"] = avatar_service
     app["sticker_store"] = sticker_store
+    app["executor_service"] = executor_service
+    app["wakeup_service"] = wakeup_service
 
     # CORS — 开发阶段 Vite(5173) → API(8080) 跨域
     cors = aiohttp_cors.setup(

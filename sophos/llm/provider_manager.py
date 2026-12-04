@@ -85,6 +85,11 @@ class ProviderManager:
         self._collector_alias: str = ""
         self._collector_model: str = ""
         self._collector_api_type: str = "openai"
+        # Executor slot (async sandbox task execution; falls back to default if unset)
+        self._executor_provider: LLMProvider | None = None
+        self._executor_alias: str = ""
+        self._executor_model: str = ""
+        self._executor_api_type: str = "openai"
         # Vision slot
         self._vision_provider: LLMProvider | None = None
         self._vision_alias: str = ""
@@ -122,6 +127,7 @@ class ProviderManager:
                 self._current_model,
             )
             await self._init_collector()
+            await self._init_executor()
             await self._init_vision()
             await self._init_trigger()
             await self._init_embedding()
@@ -131,6 +137,7 @@ class ProviderManager:
         if not settings.llm_base_url:
             logger.warning("No LLM provider configured (DB empty, LLM_BASE_URL not set)")
             await self._init_collector()
+            await self._init_executor()
             await self._init_vision()
             await self._init_trigger()
             await self._init_embedding()
@@ -138,9 +145,32 @@ class ProviderManager:
 
         await self._seed_from_env()
         await self._init_collector()
+        await self._init_executor()
         await self._init_vision()
         await self._init_trigger()
         await self._init_embedding()
+
+    async def _init_executor(self) -> None:
+        """Load optional executor slot; falls back to default provider when unset."""
+        row = await self._pool.fetchrow(
+            """
+            SELECT p.id, p.alias, p.base_urls, p.api_key, p.request_policy,
+                   a.extra_body, p.stream, a.request_timeout,
+                   a.model, a.api_type
+            FROM llm_active a
+            JOIN llm_providers p ON p.id = a.provider_id
+            WHERE a.key = 'executor'
+            """,
+        )
+        if not row:
+            logger.info("No executor provider configured (will fallback to default)")
+            return
+        self._apply_executor_row(row, api_type=row.get("api_type", "openai") or "openai")
+        logger.info(
+            "Loaded executor provider from DB: %s / %s",
+            self._executor_alias,
+            self._executor_model,
+        )
 
     async def _init_collector(self) -> None:
         """Load the collector slot independently from default and trigger."""
@@ -351,6 +381,9 @@ class ProviderManager:
         if self._collector_provider is not None:
             await self._collector_provider.close()
             self._collector_provider = None
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+            self._executor_provider = None
         if self._vision_provider is not None:
             await self._vision_provider.close()
             self._vision_provider = None
@@ -380,6 +413,10 @@ class ProviderManager:
             info["collector_alias"] = self._collector_alias
             info["collector_model"] = self._collector_model
             info["collector_api_type"] = self._collector_api_type
+        if self._executor_alias:
+            info["executor_alias"] = self._executor_alias
+            info["executor_model"] = self._executor_model
+            info["executor_api_type"] = self._executor_api_type
         if self._vision_alias:
             info["vision_alias"] = self._vision_alias
             info["vision_model"] = self._vision_model
@@ -402,6 +439,12 @@ class ProviderManager:
         if self._collector_provider is None:
             raise RuntimeError("No collector provider configured")
         return self._collector_provider
+
+    def get_executor_provider(self) -> LLMProvider:
+        """Get executor provider, falling back to default provider when unset."""
+        if self._executor_provider is not None:
+            return self._executor_provider
+        return self.get_provider()
 
     def get_trigger_provider(self) -> LLMProvider | None:
         """获取 trigger provider。未配置时返回 None。"""
@@ -670,7 +713,7 @@ class ProviderManager:
             WHERE p.alias = $1 AND a.key = ANY($2::text[])
             """,
             alias,
-            ["default", "collector", "vision", "trigger"],
+            ["default", "collector", "executor", "vision", "trigger"],
         )
         for row in rows:
             api_type = row.get("api_type", "openai") or "openai"
@@ -682,6 +725,10 @@ class ProviderManager:
                 if self._collector_provider is not None:
                     await self._collector_provider.close()
                 self._apply_collector_row(row, api_type=api_type)
+            elif row["key"] == "executor":
+                if self._executor_provider is not None:
+                    await self._executor_provider.close()
+                self._apply_executor_row(row, api_type=api_type)
             elif row["key"] == "vision":
                 if self._vision_provider is not None:
                     await self._vision_provider.close()
@@ -836,6 +883,9 @@ class ProviderManager:
         elif slot == "collector" and self._collector_provider is not None:
             self._collector_provider._extra_body = parsed or {}
             logger.debug("Hot-reloaded extra_body for collector slot")
+        elif slot == "executor" and self._executor_provider is not None:
+            self._executor_provider._extra_body = parsed or {}
+            logger.debug("Hot-reloaded extra_body for executor slot")
         elif slot == "vision" and self._vision_provider is not None:
             self._vision_provider._extra_body = parsed or {}
             logger.debug("Hot-reloaded extra_body for vision slot")
@@ -862,6 +912,7 @@ class ProviderManager:
         provider = {
             "default": self._provider,
             "collector": self._collector_provider,
+            "executor": self._executor_provider,
             "vision": self._vision_provider,
             "trigger": self._trigger_provider,
             "embedding": self._embedding_provider,
@@ -993,6 +1044,44 @@ class ProviderManager:
         )
         logger.info("Switched collector to %s / %s (api_type=%s)", alias, model, api_type)
         return f"已切换 collector 到 {alias} / {model}" + (
+            f" (api_type={api_type})" if api_type != "openai" else ""
+        )
+
+    async def switch_executor(self, alias: str, model: str, *, api_type: str = "openai") -> str:
+        """Hot-switch the executor slot."""
+        row, err = await self._fetch_and_validate(alias, api_type, "executor")
+        if err:
+            return err
+        existing_timeout = (
+            await self._pool.fetchval(
+                "SELECT request_timeout FROM llm_active WHERE key = 'executor'",
+            )
+            or 90
+        )
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+        self._apply_executor_row(
+            {**dict(row), "model": model, "extra_body": None, "request_timeout": existing_timeout},
+            api_type=api_type,
+        )
+        await self._pool.execute(
+            """
+            INSERT INTO llm_active (key, provider_id, model, api_type, extra_body, request_timeout, updated_at)
+            VALUES ('executor', $1, $2, $3, NULL, $4, now())
+            ON CONFLICT (key) DO UPDATE
+            SET provider_id = EXCLUDED.provider_id,
+                model = EXCLUDED.model,
+                api_type = EXCLUDED.api_type,
+                extra_body = NULL,
+                updated_at = EXCLUDED.updated_at
+            """,
+            row["id"],
+            model,
+            api_type,
+            existing_timeout,
+        )
+        logger.info("Switched executor to %s / %s (api_type=%s)", alias, model, api_type)
+        return f"已切换 executor 到 {alias} / {model}" + (
             f" (api_type={api_type})" if api_type != "openai" else ""
         )
 
@@ -1510,6 +1599,37 @@ class ProviderManager:
         self._collector_provider.usage_alias = row["alias"]
         self._collector_model = row["model"]
         self._collector_api_type = api_type
+
+    def _apply_executor_row(
+        self,
+        row: dict[str, Any] | asyncpg.Record,
+        api_type: str = "openai",
+    ) -> None:
+        """Build the executor provider for background sandbox tasks."""
+        extra_body = row.get("extra_body")
+        if isinstance(extra_body, str):
+            extra_body = json.loads(extra_body)
+        kwargs = {
+            "base_url": resolve_base_url(row.get("base_urls"), api_type),
+            "api_key": row["api_key"],
+            "model": row["model"],
+            "default_temperature": runtime_config.get("llm_temperature"),
+            "default_max_tokens": runtime_config.get("llm_max_tokens"),
+            "request_timeout": row.get("request_timeout", 90) or 90,
+            "stream": row.get("stream", True) if row.get("stream") is not None else True,
+            "extra_body": extra_body,
+        }
+        if api_type == "gemini":
+            self._executor_provider = GeminiProvider(**kwargs)
+        elif api_type == "anthropic":
+            self._executor_provider = AnthropicProvider(**kwargs)
+        else:
+            policy = ProviderPolicy.from_value(row.get("request_policy"))
+            self._executor_provider = OpenAICompatProvider(**kwargs, request_policy=policy.openai)
+        self._executor_alias = row["alias"]
+        self._executor_provider.usage_alias = row["alias"]
+        self._executor_model = row["model"]
+        self._executor_api_type = api_type
 
     async def _seed_from_env(self) -> None:
         """从 .env 配置 seed 一个 'default' provider 到 DB。"""

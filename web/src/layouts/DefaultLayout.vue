@@ -25,6 +25,7 @@ import {
   Wrench,
   FileText,
   FolderOpen,
+  Terminal,
   Workflow,
   LogOut,
   Sun,
@@ -71,6 +72,7 @@ const menuOptions = [
   { label: 'Prompt', key: 'prompts', icon: renderIcon(FileText) },
   { label: '工具管理', key: 'tools', icon: renderIcon(Wrench) },
   { label: '文件管理', key: 'files', icon: renderIcon(FolderOpen) },
+  { label: '沙箱', key: 'sandbox', icon: renderIcon(Terminal) },
   { label: '权限管理', key: 'permissions', icon: renderIcon(Shield) },
 ]
 

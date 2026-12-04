@@ -64,6 +64,8 @@ class MessageService:
             segments.append({"type": "text", "data": {"text": request.text}})
 
         cached_image_infos: list[dict[str, Any]] = []
+        file_uploads: list[tuple[Any, str]] = []
+        filenames_map = metadata.get("filenames") if isinstance(metadata.get("filenames"), dict) else {}
         if request.attachment_ids:
             self._require_optional_capability(adapter, Capability.MESSAGE_ATTACHMENT)
             if self.file_store is None:
@@ -99,16 +101,24 @@ class MessageService:
                         if metadata.get("sticker_id") is not None:
                             info["sticker_id"] = metadata["sticker_id"]
                         cached_image_infos.append(info)
+                    outbound_attachments.append(
+                        {
+                            "segment_index": seg_index,
+                            "kind": stored.kind,
+                            "mime_type": stored.mime_type,
+                            "file_id": stored.id,
+                        }
+                    )
                 else:
-                    segments.append({"type": "file", "data": {"file_id": stored.id}})
-                outbound_attachments.append(
-                    {
-                        "segment_index": seg_index,
-                        "kind": stored.kind,
-                        "mime_type": stored.mime_type,
-                        "file_id": stored.id,
-                    }
-                )
+                    self._require_optional_capability(adapter, Capability.FILE_UPLOAD)
+                    fname = str(filenames_map.get(str(stored.id)) or filenames_map.get(stored.id) or "").strip()
+                    if not fname:
+                        db_fname = await self.store.pool.fetchval(
+                            "SELECT filename FROM attachments WHERE file_id = $1 AND filename IS NOT NULL LIMIT 1",
+                            stored.id,
+                        )
+                        fname = str(db_fname or f"file_{stored.id}")
+                    file_uploads.append((stored, fname))
             if cached_image_infos and "images" not in metadata:
                 metadata["images"] = cached_image_infos
 
@@ -127,34 +137,86 @@ class MessageService:
                         }
                     )
 
-        if not segments:
+        if not segments and not file_uploads:
             raise ValueError("message content cannot be empty")
 
-        try:
-            delivered = await adapter.send_message(AdapterSendRequest(conversation=conversation, segments=segments))
-        except Exception as exc:
-            with observability.scope(conversation_id=request.conversation_id):
-                await observability.record_error("send_message", exc)
-            raise
-        observability.message_sent(conversation.conversation_id)
-        internal_id = await self.store.save_outbound_message(
-            adapter_binding_id=adapter.binding_id,
-            conversation_id=conversation.conversation_id,
-            sender_identity_id=adapter.self_identity.identity_id,
-            external_message_id=delivered.external_message_id,
-            segments=segments,
-            reply_to_message_id=request.reply_to_message_id,
-            occurred_at=delivered.occurred_at,
-            metadata=metadata,
-            raw_payload=delivered.raw_payload,
-        )
-        if outbound_attachments:
-            await self.store.save_attachments(internal_id, outbound_attachments)
-        return SentMessage(
-            message_id=internal_id,
-            conversation_id=conversation.conversation_id,
-            external_message_id=delivered.external_message_id,
-        )
+        last_sent: SentMessage | None = None
+        if segments:
+            try:
+                delivered = await adapter.send_message(
+                    AdapterSendRequest(conversation=conversation, segments=segments)
+                )
+            except Exception as exc:
+                with observability.scope(conversation_id=request.conversation_id):
+                    await observability.record_error("send_message", exc)
+                raise
+            observability.message_sent(conversation.conversation_id)
+            internal_id = await self.store.save_outbound_message(
+                adapter_binding_id=adapter.binding_id,
+                conversation_id=conversation.conversation_id,
+                sender_identity_id=adapter.self_identity.identity_id,
+                external_message_id=delivered.external_message_id,
+                segments=segments,
+                reply_to_message_id=request.reply_to_message_id,
+                occurred_at=delivered.occurred_at,
+                metadata=metadata,
+                raw_payload=delivered.raw_payload,
+            )
+            if outbound_attachments:
+                await self.store.save_attachments(internal_id, outbound_attachments)
+            last_sent = SentMessage(
+                message_id=internal_id,
+                conversation_id=conversation.conversation_id,
+                external_message_id=delivered.external_message_id,
+            )
+
+        for stored, fname in file_uploads:
+            upload_fn = getattr(adapter, "upload_file", None)
+            if not callable(upload_fn):
+                raise CapabilityUnavailableError("adapter does not implement upload_file")
+            try:
+                delivered = await upload_fn(conversation, file_id=stored.id, filename=fname)
+            except Exception as exc:
+                with observability.scope(conversation_id=request.conversation_id):
+                    await observability.record_error("upload_file", exc)
+                raise
+            observability.message_sent(conversation.conversation_id)
+            file_segs = [
+                {
+                    "type": "file",
+                    "data": {"file_id": stored.id, "name": fname, "size": stored.size_bytes},
+                }
+            ]
+            file_msg_id = await self.store.save_outbound_message(
+                adapter_binding_id=adapter.binding_id,
+                conversation_id=conversation.conversation_id,
+                sender_identity_id=adapter.self_identity.identity_id,
+                external_message_id=delivered.external_message_id,
+                segments=file_segs,
+                occurred_at=delivered.occurred_at,
+                metadata={},
+                raw_payload=delivered.raw_payload,
+            )
+            await self.store.save_attachments(
+                file_msg_id,
+                [
+                    {
+                        "segment_index": 0,
+                        "kind": "file",
+                        "mime_type": stored.mime_type,
+                        "filename": fname,
+                        "file_id": stored.id,
+                    }
+                ],
+            )
+            last_sent = SentMessage(
+                message_id=file_msg_id,
+                conversation_id=conversation.conversation_id,
+                external_message_id=delivered.external_message_id,
+            )
+
+        assert last_sent is not None
+        return last_sent
 
     @staticmethod
     def _require_optional_capability(adapter: object, capability: Capability) -> None:

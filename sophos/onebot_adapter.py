@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import logging
+import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from sophos.config import settings
 from sophos.file_store import normalize_md5_hex
 from sophos.onebot_api import OneBotAPI
 
@@ -54,6 +57,7 @@ class OneBot11Adapter:
             Capability.CONVERSATION_ANNOUNCE,
             Capability.CONVERSATION_LEAVE,
             Capability.AVATAR,
+            Capability.FILE_UPLOAD,
         }
     )
 
@@ -350,6 +354,59 @@ class OneBot11Adapter:
     async def recall_message(self, conversation: ConversationRef, external_message_id: str) -> None:
         del conversation
         await self.api.call("delete_msg", {"message_id": self._coerce_id(external_message_id)})
+
+    async def upload_file(
+        self,
+        conversation: ConversationRef,
+        *,
+        file_id: int,
+        filename: str,
+    ) -> AdapterSendResult:
+        """Upload a non-image file via OneBot upload_group_file / upload_private_file."""
+        if self.file_store is None:
+            raise RuntimeError("OneBot11Adapter requires file_store to upload files")
+        raw_bytes = await self.file_store.read(file_id)
+        safe_name = Path(filename or f"file_{file_id}").name or f"file_{file_id}"
+        handoff_root = Path(settings.handoff_dir)
+        handoff_path: Path | None = None
+        try:
+            handoff_root.mkdir(parents=True, exist_ok=True)
+            handoff_path = handoff_root / f"{uuid.uuid4().hex}_{safe_name}"
+            handoff_path.write_bytes(raw_bytes)
+            file_arg = str(handoff_path)
+        except OSError:
+            file_arg = f"base64://{base64.b64encode(raw_bytes).decode('ascii')}"
+
+        try:
+            if conversation.kind == ConversationKind.GROUP:
+                result = await self.api.call(
+                    "upload_group_file",
+                    {
+                        "group_id": self._coerce_id(conversation.external_conversation_id),
+                        "file": file_arg,
+                        "name": safe_name,
+                    },
+                )
+            elif conversation.kind == ConversationKind.DIRECT:
+                result = await self.api.call(
+                    "upload_private_file",
+                    {
+                        "user_id": self._coerce_id(conversation.external_conversation_id),
+                        "file": file_arg,
+                        "name": safe_name,
+                    },
+                )
+            else:
+                raise ValueError(f"OneBot 11 cannot upload files to {conversation.kind.value} conversations")
+        finally:
+            if handoff_path is not None:
+                handoff_path.unlink(missing_ok=True)
+
+        return AdapterSendResult(
+            external_message_id=str((result or {}).get("message_id") or f"file:{uuid.uuid4().hex[:12]}"),
+            occurred_at=datetime.now(tz=UTC),
+            raw_payload=result if isinstance(result, dict) else {},
+        )
 
     # ── ConversationAdmin ────────────────────────────────
 

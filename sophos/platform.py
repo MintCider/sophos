@@ -37,6 +37,7 @@ class Capability(StrEnum):
     CONVERSATION_ANNOUNCE = "conversation.announce"
     CONVERSATION_LEAVE = "conversation.leave"
     AVATAR = "avatar"
+    FILE_UPLOAD = "file.upload"
 
 
 @dataclass(frozen=True, slots=True)

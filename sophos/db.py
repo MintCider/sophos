@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -294,6 +294,68 @@ CREATE TABLE sticker_sightings (
     sender_identity_id BIGINT,
     message_id         BIGINT,
     seen_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_SANDBOX_WORKSPACES_TABLE = """\
+CREATE TABLE sandbox_workspaces (
+    id              BIGSERIAL   PRIMARY KEY,
+    conversation_id BIGINT      NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+    container_id    TEXT,
+    status          TEXT        NOT NULL DEFAULT 'stopped'
+        CHECK (status IN ('running', 'stopped', 'resetting')),
+    network_mode    TEXT        NOT NULL DEFAULT 'egress'
+        CHECK (network_mode IN ('egress', 'none')),
+    pinned          BOOLEAN     NOT NULL DEFAULT false,
+    size_bytes      BIGINT      NOT NULL DEFAULT 0,
+    last_used_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_SANDBOX_TASKS_TABLE = """\
+CREATE TABLE sandbox_tasks (
+    id                  BIGSERIAL   PRIMARY KEY,
+    task_id             TEXT        NOT NULL UNIQUE,
+    conversation_id     BIGINT      NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    requested_by_user_id BIGINT,
+    reply_to_message_id BIGINT,
+    is_master           BOOLEAN     NOT NULL DEFAULT false,
+    status              TEXT        NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'preempted', 'interrupted')),
+    goal                TEXT        NOT NULL,
+    instructions        TEXT        NOT NULL DEFAULT '',
+    input_file_ids      BIGINT[]    NOT NULL DEFAULT '{}',
+    brief               TEXT,
+    artifacts           JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    workspace_changes   TEXT[]      NOT NULL DEFAULT '{}',
+    exec_log            JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    error               TEXT,
+    rounds_used         INTEGER     NOT NULL DEFAULT 0,
+    wakeup_depth        INTEGER     NOT NULL DEFAULT 0,
+    started_at          TIMESTAMPTZ,
+    completed_at        TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_WAKEUP_EVENTS_TABLE = """\
+CREATE TABLE wakeup_events (
+    id                  BIGSERIAL   PRIMARY KEY,
+    source              TEXT        NOT NULL,
+    conversation_id     BIGINT      NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    trigger_user_id     BIGINT,
+    priority            TEXT        NOT NULL DEFAULT 'high'
+        CHECK (priority IN ('high', 'low')),
+    entry_node          TEXT        NOT NULL DEFAULT 'actor',
+    coalesce_key        TEXT,
+    wakeup_depth        INTEGER     NOT NULL DEFAULT 0,
+    status              TEXT        NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'processing', 'done', 'expired', 'failed')),
+    payload             JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    expires_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at        TIMESTAMPTZ
 );
 """
 
@@ -768,6 +830,19 @@ _CREATE_INDEXES = [
     ON sticker_sightings (sticker_id, seen_at DESC);
     """,
     """\
+    CREATE INDEX idx_sandbox_tasks_conv_time
+    ON sandbox_tasks (conversation_id, created_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_sandbox_tasks_status
+    ON sandbox_tasks (status, created_at ASC);
+    """,
+    """\
+    CREATE INDEX idx_wakeup_events_pending
+    ON wakeup_events (conversation_id, status, created_at ASC)
+    WHERE status = 'pending';
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -832,6 +907,9 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_STICKERS_TABLE,
                 _CREATE_STICKER_VARIANTS_TABLE,
                 _CREATE_STICKER_SIGHTINGS_TABLE,
+                _CREATE_SANDBOX_WORKSPACES_TABLE,
+                _CREATE_SANDBOX_TASKS_TABLE,
+                _CREATE_WAKEUP_EVENTS_TABLE,
                 _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,

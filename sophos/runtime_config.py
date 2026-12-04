@@ -57,6 +57,21 @@ _DEFAULTS: dict[str, Any] = {
     "cleanup_memories_max_bytes": 2 * 1024 * 1024 * 1024,  # 2GB
     "cleanup_files_cache_max_bytes": 500 * 1024 * 1024,  # 500MiB
     "cleanup_interval_seconds": 3600,  # 1 小时
+    # 可控沙箱分级配额与执行限制
+    "sandbox_user_cpu": 1.0,
+    "sandbox_user_memory_mb": 512,
+    "sandbox_user_disk_mb": 512,
+    "sandbox_user_cooldown_seconds": 60,
+    "sandbox_user_max_rounds": 12,
+    "sandbox_user_exec_timeout": 60,
+    "sandbox_master_cpu": 1.5,
+    "sandbox_master_memory_mb": 1536,
+    "sandbox_master_disk_mb": 2048,
+    "sandbox_master_max_rounds": 25,
+    "sandbox_master_exec_timeout": 300,
+    "sandbox_max_queue_size": 3,
+    "sandbox_max_total_bytes": 5 * 1024 * 1024 * 1024,  # 5GiB
+    "sandbox_idle_stop_seconds": 600,
 }
 
 _cache: dict[str, Any] = {}

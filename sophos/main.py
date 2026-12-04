@@ -29,8 +29,10 @@ from sophos.onebot_api import OneBotAPI
 from sophos.pipeline import INGEST_STAGES, RESPONSE_STAGES, Pipeline, PipelineContext, _get_registry
 from sophos.platform import PlatformAdapter
 from sophos.platform_store import PlatformStore
+from sophos.sandbox import ExecutorService, SandboxClient, fail_interrupted_sandbox_tasks
 from sophos.stickers import StickerStore
 from sophos.tools.image_gen import fail_interrupted_image_generations, init_image_config
+from sophos.wakeup import WakeupService
 
 logger = logging.getLogger("sophos")
 
@@ -49,6 +51,7 @@ async def handle_event(
     file_store: FileStore | None = None,
     avatar_service: AvatarService | None = None,
     sticker_store: StickerStore | None = None,
+    executor_service: ExecutorService | None = None,
 ) -> None:
     """Normalize and process one platform event through the core pipeline."""
     message = await adapter.normalize_event(event)
@@ -64,6 +67,7 @@ async def handle_event(
         file_store=file_store,
         avatar_service=avatar_service,
         sticker_store=sticker_store,
+        executor_service=executor_service,
     )
     if memory_store is not None:
         ctx.state["memory_store"] = memory_store
@@ -82,6 +86,7 @@ async def ws_loop(
     file_store: FileStore | None = None,
     avatar_service: AvatarService | None = None,
     sticker_store: StickerStore | None = None,
+    executor_service: ExecutorService | None = None,
 ) -> None:
     """连接 OneBot 11 WebSocket（NapCat、SnowLuma 等）并持续监听消息。"""
     ws_url = settings.onebot_ws_url
@@ -130,6 +135,7 @@ async def ws_loop(
             file_store=file_store,
             avatar_service=avatar_service,
             sticker_store=sticker_store,
+            executor_service=executor_service,
         )
 
     async with aiohttp.ClientSession() as session:
@@ -192,6 +198,9 @@ async def start() -> None:
     interrupted_imgs = await fail_interrupted_image_generations(pool)
     if interrupted_imgs:
         logger.warning("Marked %d interrupted image generation task(s) as failed", interrupted_imgs)
+    interrupted_sb = await fail_interrupted_sandbox_tasks(pool)
+    if interrupted_sb:
+        logger.warning("Marked %d interrupted sandbox task(s) as interrupted", interrupted_sb)
 
     # 初始化运行时配置
     await runtime_config.init(pool)
@@ -207,6 +216,32 @@ async def start() -> None:
     # 初始化记忆存储
     memory_store = MemoryStore(pool, provider_mgr.get_embedding_provider())
 
+    # 初始化通用异步唤醒与沙箱执行器
+    wakeup_service = WakeupService(
+        pool=pool,
+        store=store,
+        platform_store=platform_store,
+        router=router,
+        message_service=message_service,
+        provider_mgr=provider_mgr,
+        memory_store=memory_store,
+        file_store=file_store,
+        avatar_service=avatar_service,
+        sticker_store=sticker_store,
+    )
+    sandbox_client = SandboxClient()
+    executor_service = ExecutorService(
+        pool=pool,
+        file_store=file_store,
+        provider_mgr=provider_mgr,
+        sandbox_client=sandbox_client,
+        wakeup_service=wakeup_service,
+    )
+    wakeup_service.set_executor_service(executor_service)
+    recovered_wakeups = await wakeup_service.recover_pending()
+    if recovered_wakeups:
+        logger.info("Scheduled recovery for %d conversation(s) with pending wakeups", recovered_wakeups)
+
     # 启动 HTTP API server（非阻塞）
     app = await create_app(
         pool=pool,
@@ -217,6 +252,8 @@ async def start() -> None:
         file_store=file_store,
         avatar_service=avatar_service,
         sticker_store=sticker_store,
+        executor_service=executor_service,
+        wakeup_service=wakeup_service,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -239,10 +276,13 @@ async def start() -> None:
             file_store=file_store,
             avatar_service=avatar_service,
             sticker_store=sticker_store,
+            executor_service=executor_service,
         )
     finally:
         avatar_task.cancel()
         cleanup_task.cancel()
+        await executor_service.close()
+        await wakeup_service.close()
         await runner.cleanup()
         await provider_mgr.close()
         await close_db()

@@ -78,7 +78,7 @@ const ALL_PERMS = [
   'bot', 'bot.shared', 'bot.direct',
   'cmd.tools', 'cmd.config', 'cmd.llm',
   'cmd.trigger', 'cmd.memory', 'cmd.prompt',
-  'delegate',
+  'delegate', 'sandbox.exec',
 ].map(p => ({ label: p, value: p }))
 
 const SCOPE_TYPES = [

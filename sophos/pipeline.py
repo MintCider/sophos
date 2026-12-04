@@ -10,7 +10,7 @@ import random
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import aiohttp
@@ -59,6 +59,7 @@ from sophos.memory.profile import build_core_profile_block, build_user_profile_b
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
+from sophos.sandbox import ExecutorService
 from sophos.stickers import StickerStore, format_top_stickers_block
 from sophos.tools.avatars import AVATAR_TOOLS
 from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS
@@ -67,10 +68,12 @@ from sophos.tools.image_gen import IMAGE_GEN_TOOLS
 from sophos.tools.memory import MEMORY_TOOLS
 from sophos.tools.messaging import ALL_MESSAGING_TOOLS
 from sophos.tools.registry import ToolRegistry
+from sophos.tools.sandbox import SANDBOX_TOOL_NAMES, SANDBOX_TOOLS
 from sophos.tools.stickers import STICKER_TOOLS
 from sophos.tools.vision import VISION_TOOLS
 from sophos.tools.web import WEB_TOOLS
 from sophos.vision import process_message_images
+from sophos.wakeup import MAX_WAKEUP_DEPTH
 
 logger = logging.getLogger("sophos")
 
@@ -98,6 +101,7 @@ class PipelineContext:
     file_store: FileStore | None = None
     avatar_service: AvatarService | None = None
     sticker_store: StickerStore | None = None
+    executor_service: ExecutorService | None = None
 
     # ── 可变状态（stage 间共享）──
     state: dict[str, Any] = field(default_factory=dict)
@@ -114,6 +118,7 @@ class PipelineContext:
         file_store: FileStore | None = None,
         avatar_service: AvatarService | None = None,
         sticker_store: StickerStore | None = None,
+        executor_service: ExecutorService | None = None,
     ) -> "PipelineContext":
         """从适配器规范化消息构建内部上下文。"""
         segments = message.segments
@@ -133,6 +138,7 @@ class PipelineContext:
             file_store=file_store,
             avatar_service=avatar_service,
             sticker_store=sticker_store,
+            executor_service=executor_service,
         )
 
 
@@ -346,6 +352,7 @@ def _get_registry() -> ToolRegistry:
             + VISION_TOOLS
             + AVATAR_TOOLS
             + STICKER_TOOLS
+            + SANDBOX_TOOLS
             + WEB_TOOLS
             + IMAGE_GEN_TOOLS
             + IMAGE_ASSET_TOOLS
@@ -505,6 +512,12 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         except Exception:
             logger.warning("Failed to build top stickers block", exc_info=True)
 
+    # ── 主动唤醒事件块（仅由 WakeupService 传入，置于尾部不破坏前缀缓存）──
+    extra_turn_blocks = ctx.state.get("extra_turn_blocks") or []
+    for block in extra_turn_blocks:
+        if block:
+            turn_blocks.append(str(block))
+
     prompt_values["context_blocks"] = "\n---\n".join(static_system_blocks)
     messages.append({"role": "user", "content": format_turn_runtime_block(prompt_values, turn_blocks)})
     prompt_versions: dict[str, int | None] = {}
@@ -603,6 +616,9 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         "file_store": getattr(ctx, "file_store", None),
         "avatar_service": getattr(ctx, "avatar_service", None),
         "sticker_store": getattr(ctx, "sticker_store", None),
+        "executor_service": getattr(ctx, "executor_service", None),
+        "wakeup_depth": int(ctx.state.get("wakeup_depth") or 0),
+        "sandbox_user_id": ctx.state.get("wakeup_trigger_user_id", ctx.user_id),
     }
     if memory_store:
         tool_context["memory_store"] = memory_store
@@ -627,11 +643,28 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         allowed = set(whitelist)
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] in allowed]
 
-    # 条件工具过滤（API key / provider 未配置时隐藏）
+    # 条件工具过滤（API key / provider 未配置或无权限时隐藏）
     _disabled: set[str] = set()
     _disabled.update(tool for tool in search_providers.TOOL_CAPABILITY if search_providers.resolve(tool) is None)
     if not vision_provider:
         _disabled.add("view_image")
+
+    executor_service = getattr(ctx, "executor_service", None)
+    sandbox_uid = tool_context["sandbox_user_id"]
+    can_sandbox = False
+    if executor_service is not None and executor_service.is_available() and sandbox_uid is not None:
+        can_sandbox = await _perm.has_permission(
+            _pool,
+            int(sandbox_uid),
+            _scope_type,
+            _scope_id,
+            "sandbox.exec",
+        )
+    if not can_sandbox:
+        _disabled.update(SANDBOX_TOOL_NAMES)
+    elif int(tool_context["wakeup_depth"]) >= MAX_WAKEUP_DEPTH:
+        _disabled.add("dispatch_task")
+
     if _disabled:
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] not in _disabled]
 
@@ -663,6 +696,9 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         raise RuntimeError(f"No provider configured for workflow model slot: {slot}")
 
     workflow = load_active_workflow()
+    entry_override = ctx.state.get("entry_node_override")
+    if entry_override and any(n.node_id == entry_override for n in workflow.nodes):
+        workflow = replace(workflow, entry_node=str(entry_override))
     transcript = transcript_from_messages(messages)
     llm_context = LLMWorkflowContext(
         messages=messages,

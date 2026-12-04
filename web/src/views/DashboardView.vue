@@ -92,8 +92,8 @@ function relativeTime(value: string | null) {
 const totals = computed(() => data.value?.totals ?? { messages: 0, replies: 0, tokens: 0, calls: 0, errors: 0, active_conversations: 0, failures: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, missing_usage: 0 })
 const palette = ['#8875e8', '#73a4dc', '#65b8a0', '#d6ad6e']
 const rows = computed(() => (data.value?.conversations ?? []).map(g => ({ ...g, initials: Array.from(g.name)[0], color: palette[g.id % palette.length], active: relativeTime(g.last_active) })))
-const slotLabels: Record<string, string> = { actor: '对话回复', trigger: '触发判断', collector: '信息收集', vision: '图片识别', image: '绘图', embedding: '向量嵌入' }
-const slotColors: Record<string, string> = { actor: '#8875e8', trigger: '#73a4dc', collector: '#65b8a0', vision: '#d6ad6e', image: '#ce87b4', embedding: '#6ca8a6' }
+const slotLabels: Record<string, string> = { actor: '对话回复', trigger: '触发判断', collector: '信息收集', executor: '沙箱执行', vision: '图片识别', image: '绘图', embedding: '向量嵌入' }
+const slotColors: Record<string, string> = { actor: '#8875e8', trigger: '#73a4dc', collector: '#65b8a0', executor: '#e08b55', vision: '#d6ad6e', image: '#ce87b4', embedding: '#6ca8a6' }
 const slots = computed(() => (data.value?.slots ?? []).map((s, i) => ({ ...s, name: s.slot, label: slotLabels[s.slot] ?? s.slot, share: totals.value.tokens ? s.tokens / totals.value.tokens * 100 : 0, color: slotColors[s.slot] ?? palette[i % palette.length] })))
 const toolLabels: Record<string, string> = { web_search: '搜索', web_fetch: '网页提取' }
 const webTools = computed(() => (data.value?.tools ?? []).map(t => ({

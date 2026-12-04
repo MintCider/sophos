@@ -33,6 +33,7 @@ _PERMISSIONS = frozenset(
         "cmd.memory",
         "cmd.prompt",
         "delegate",
+        "sandbox.exec",
     }
 )
 
