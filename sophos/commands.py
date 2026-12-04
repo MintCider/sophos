@@ -960,6 +960,7 @@ _ALL_PERMS: frozenset[str] = frozenset(
         "cmd.memory",
         "cmd.prompt",
         "delegate",
+        "sandbox.exec",
     }
 )
 
@@ -974,6 +975,8 @@ _PERM_ALIASES: dict[str, str] = {
     "memory": "cmd.memory",
     "prompt": "cmd.prompt",
     "delegate": "delegate",
+    "sandbox": "sandbox.exec",
+    "sandbox.exec": "sandbox.exec",
 }
 
 
