@@ -758,13 +758,13 @@ class FileStore:
         for table, col in PINNED_REF_TABLES:
             row = await self._pool.fetchrow(
                 f"""
-                SELECT COUNT(DISTINCT f.id) AS count, COALESCE(SUM(DISTINCT_SIZE.size_bytes), 0) AS bytes
+                SELECT COUNT(*) AS count, COALESCE(SUM(distinct_files.size_bytes), 0) AS bytes
                 FROM (
                     SELECT DISTINCT f.id, f.size_bytes
                     FROM files f
                     JOIN {table} ref ON ref.{col} = f.id
                     WHERE f.stored
-                ) DISTINCT_SIZE
+                ) distinct_files
                 """
             )
             pinned_breakdown[table] = {
