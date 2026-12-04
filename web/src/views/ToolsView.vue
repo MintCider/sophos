@@ -439,8 +439,9 @@ onMounted(loadTools)
                   </div>
 
                   <p class="config-tip">
-                    OpenAI 标准调用 <code>/images/generations</code>，Gemini 标准调用
-                    <code>generateImages</code>。确保所选供应商已配置对应 Base URL。
+                    OpenAI 标准调用 <code>/images/generations</code> 与 <code>/images/edits</code>；Gemini
+                    非 Imagen 模型自动调用 <code>:generateContent</code>（支持改图与多图融合），Imagen 模型调用
+                    <code>:generateImages</code>。
                   </p>
 
                   <div class="action-row">

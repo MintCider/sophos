@@ -108,7 +108,8 @@ _DEFAULT_COLLECTOR = """\
 - search_memory：搜索长期记忆，返回相关记忆及其内部 ID。
 - web_search：搜索互联网并返回相关结果。
 - web_fetch：读取指定网页的正文。
-- view_image：读取网络图片并返回图片描述。
+- view_image：查看本地 file_id 或网络图片并返回图片描述。
+- list_image_assets：列出长期保存的参考图片素材（人设图、画风、蒙版等）及其 file_id。
 - check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
 

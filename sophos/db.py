@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -212,6 +212,23 @@ CREATE TABLE attachments (
     file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
     metadata        JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_IMAGE_ASSETS_TABLE = """\
+CREATE TABLE image_assets (
+    id              BIGSERIAL       PRIMARY KEY,
+    slug            TEXT            NOT NULL UNIQUE,
+    kind            TEXT            NOT NULL
+        CHECK (kind IN ('persona', 'subject', 'style', 'mask', 'other')),
+    title           TEXT            NOT NULL DEFAULT '',
+    description     TEXT            NOT NULL DEFAULT '',
+    file_id         BIGINT          NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    scope_type      VARCHAR(16)     NOT NULL DEFAULT 'global'
+        CHECK (scope_type IN ('global', 'conversation')),
+    scope_id        BIGINT          NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
 );
 """
 
@@ -634,6 +651,14 @@ _CREATE_INDEXES = [
     WHERE file_id IS NOT NULL;
     """,
     """\
+    CREATE INDEX idx_image_assets_scope
+    ON image_assets (scope_type, scope_id, kind);
+    """,
+    """\
+    CREATE INDEX idx_image_assets_file
+    ON image_assets (file_id);
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -693,6 +718,7 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_MESSAGES_TABLE,
                 _CREATE_FILES_TABLE,
                 _CREATE_ATTACHMENTS_TABLE,
+                _CREATE_IMAGE_ASSETS_TABLE,
                 _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,

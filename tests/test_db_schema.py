@@ -7,6 +7,7 @@ from sophos.db import (
     _CREATE_CUSTOM_TOOLS_TABLE,
     _CREATE_FILES_TABLE,
     _CREATE_IDENTITY_AUTH_AUDIT_TABLE,
+    _CREATE_IMAGE_ASSETS_TABLE,
     _CREATE_IMAGE_GENERATIONS_TABLE,
     _CREATE_INDEXES,
     _CREATE_LLM_PROVIDERS_TABLE,
@@ -51,7 +52,7 @@ class DatabaseSchemaTests(unittest.TestCase):
         )
 
     def test_schema_has_platform_neutral_identity_and_conversation_keys(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 8)
+        self.assertEqual(SCHEMA_VERSION, 9)
         self.assertIn("platform, identity_namespace, external_user_id", _CREATE_USER_IDENTITIES_TABLE)
         self.assertIn("parent_conversation_id", _CREATE_CONVERSATIONS_TABLE)
         self.assertIn("'direct', 'group', 'channel', 'thread'", _CREATE_CONVERSATIONS_TABLE)
@@ -93,11 +94,16 @@ class DatabaseSchemaTests(unittest.TestCase):
                 "mask_file_id",
             }.issubset(gen_cols)
         )
+        asset_cols = _declared_columns(_CREATE_IMAGE_ASSETS_TABLE)
+        self.assertTrue(
+            {"slug", "kind", "title", "description", "file_id", "scope_type", "scope_id"}.issubset(asset_cols)
+        )
         indexes = "\n".join(_CREATE_INDEXES)
         self.assertIn("idx_files_md5", indexes)
         self.assertIn("idx_files_stored_lru", indexes)
         self.assertIn("idx_attachments_file", indexes)
         self.assertIn("idx_image_generations_conversation_time", indexes)
+        self.assertIn("idx_image_assets_scope", indexes)
 
     def test_message_query_and_cleanup_indexes_are_declared(self) -> None:
         indexes = "\n".join(_CREATE_INDEXES)

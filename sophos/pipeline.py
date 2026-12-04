@@ -59,6 +59,7 @@ from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
 from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS
+from sophos.tools.image_assets import IMAGE_ASSET_TOOLS
 from sophos.tools.image_gen import IMAGE_GEN_TOOLS
 from sophos.tools.memory import MEMORY_TOOLS
 from sophos.tools.messaging import ALL_MESSAGING_TOOLS
@@ -328,6 +329,7 @@ def _get_registry() -> ToolRegistry:
             + VISION_TOOLS
             + WEB_TOOLS
             + IMAGE_GEN_TOOLS
+            + IMAGE_ASSET_TOOLS
         ):
             _tool_registry.register(tool)
     return _tool_registry

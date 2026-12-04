@@ -14,18 +14,24 @@ from uuid import uuid4
 import aiohttp
 
 from sophos import observability
-from sophos.file_store import FileStore, StoredFile
+from sophos.file_store import FileStore, FileStoreError, StoredFile
 from sophos.llm.provider_manager import resolve_base_url
+from sophos.media_prep import PreparedImage, prepare_mask_image, prepare_reference_images
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
 from sophos.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_DESCRIPTION = "根据文本描述生成图像，并将图片发送到当前对话中"
+_DEFAULT_DESCRIPTION = (
+    "调用图像生成/编辑 API（支持文生图、以图生图、局部改图与多图参考融合），"
+    "结果自动落盘并可发送到当前对话"
+)
 _DEFAULT_SIZE = "auto"
+_DEFAULT_ASPECT_RATIO = "auto"
 _DEFAULT_FORMAT = "png"
 _DEFAULT_QUALITY = "auto"
+_DEFAULT_BACKGROUND = "auto"
 _DEFAULT_REQUEST_TIMEOUT = 600
 _IMAGE_TOOL_NAME = "generate_image"
 _IMAGE_API_TYPES = frozenset({"openai", "gemini"})
@@ -40,15 +46,59 @@ _SIZE_OPTIONS = [
     "3840x2160",
     "2160x3840",
 ]
+_ASPECT_RATIO_OPTIONS = [
+    "auto",
+    "1:1",
+    "3:4",
+    "4:3",
+    "2:3",
+    "3:2",
+    "4:5",
+    "5:4",
+    "9:16",
+    "16:9",
+    "21:9",
+]
 _FORMAT_OPTIONS = ["png", "jpeg", "webp"]
 _QUALITY_OPTIONS = ["auto", "low", "medium", "high"]
+_BACKGROUND_OPTIONS = ["auto", "transparent", "opaque"]
+
+_SIZE_TO_ASPECT_RATIO: dict[str, str] = {
+    "1024x1024": "1:1",
+    "2048x2048": "1:1",
+    "1536x1024": "3:2",
+    "1024x1536": "2:3",
+    "2048x1152": "16:9",
+    "3840x2160": "16:9",
+    "2160x3840": "9:16",
+}
 
 _DEFAULT_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
         "prompt": {
             "type": "string",
-            "description": "图像描述（英文效果更佳）",
+            "description": "图像生成、改图或参考融合指令（英文效果更佳）",
+        },
+        "reference_file_ids": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": (
+                "参考输入图片的 file_id 列表（来自上下文 #f123、list_image_assets 或 check_image_queue）："
+                "不传=文生图；1 张=以图生图或无蒙版局部改图；多张=多图参考融合"
+            ),
+        },
+        "mask_file_id": {
+            "type": "integer",
+            "description": (
+                "局部重绘蒙版的 file_id（需带 Alpha 透明通道，透明区为重绘区域；"
+                "必须与 reference_file_ids[0] 配套使用）"
+            ),
+        },
+        "aspect_ratio": {
+            "type": "string",
+            "enum": _ASPECT_RATIO_OPTIONS,
+            "description": "画幅比例，如 1:1、16:9、9:16、3:4、4:3 等，默认 auto",
         },
         "size": {
             "type": "string",
@@ -64,13 +114,43 @@ _DEFAULT_PARAMETERS: dict[str, Any] = {
             "enum": _QUALITY_OPTIONS,
             "description": "图片画质",
         },
+        "background": {
+            "type": "string",
+            "enum": _BACKGROUND_OPTIONS,
+            "description": "背景类型：auto / transparent（透明底，适合表情包贴纸）/ opaque",
+        },
+        "deliver": {
+            "type": "boolean",
+            "description": (
+                "生成后是否直接发送到当前对话，默认 true；"
+                "设为 false 则仅落盘并返回任务记录（可用 check_image_queue 查 file_id）"
+            ),
+        },
         "callback_text": {
             "type": "string",
-            "description": "图片发送成功后，再单独发送到当前对话的文本消息（可选）",
+            "description": "图片发送成功后，再单独发送到当前对话的文本消息（可选，deliver=true 时生效）",
         },
     },
     "required": ["prompt"],
 }
+
+
+def _is_imagen_model(model_name: str) -> bool:
+    return "imagen" in model_name.lower()
+
+
+def _resolve_gemini_image_config(size: str, aspect_ratio: str) -> dict[str, Any]:
+    image_config: dict[str, Any] = {}
+    if aspect_ratio and aspect_ratio != "auto":
+        image_config["aspectRatio"] = aspect_ratio
+    elif size in _SIZE_TO_ASPECT_RATIO:
+        image_config["aspectRatio"] = _SIZE_TO_ASPECT_RATIO[size]
+    if size and size != "auto":
+        if "3840" in size or "4k" in size.lower():
+            image_config["imageSize"] = "4K"
+        elif "2048" in size or "2k" in size.lower():
+            image_config["imageSize"] = "2K"
+    return image_config
 
 
 def _normalize_config(raw: Any) -> dict[str, Any]:
@@ -299,6 +379,8 @@ def _serialize_generation_row(row: Any) -> dict[str, Any]:
         "prompt": row["prompt"],
         "callback_text": row["callback_text"],
         "params": params or {},
+        "reference_file_ids": list(row.get("reference_file_ids") or ()),
+        "mask_file_id": row.get("mask_file_id"),
         "error": row["error"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
@@ -315,15 +397,17 @@ async def _register_generation_task(
     prompt: str,
     callback_text: str | None,
     params: dict[str, Any],
+    reference_file_ids: list[int] | None = None,
+    mask_file_id: int | None = None,
 ) -> str:
     task_id = f"img_{uuid4().hex[:12]}"
     await pool.execute(
         """
         INSERT INTO image_generations (
             task_id, conversation_id, status, provider_alias, model_name, api_type,
-            prompt, callback_text, params
+            prompt, callback_text, params, reference_file_ids, mask_file_id
         )
-        VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8::jsonb)
+        VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8::jsonb, $9::bigint[], $10)
         """,
         task_id,
         conversation_id,
@@ -333,6 +417,8 @@ async def _register_generation_task(
         prompt,
         callback_text,
         json.dumps(params, ensure_ascii=False),
+        reference_file_ids or [],
+        mask_file_id,
     )
     return task_id
 
@@ -423,12 +509,22 @@ class ImageGenerationTool(Tool):
         pool = context["pool"]
         prompt = params["prompt"]
         size = params.get("size") or _DEFAULT_SIZE
+        aspect_ratio = params.get("aspect_ratio") or _DEFAULT_ASPECT_RATIO
         fmt = params.get("format") or _DEFAULT_FORMAT
         quality = params.get("quality") or _DEFAULT_QUALITY
+        background = params.get("background") or _DEFAULT_BACKGROUND
+        deliver = bool(params.get("deliver", True))
+        raw_refs = params.get("reference_file_ids") or []
+        reference_file_ids = [int(fid) for fid in raw_refs]
+        raw_mask = params.get("mask_file_id")
+        mask_file_id = int(raw_mask) if raw_mask is not None else None
         raw_callback_text = params.get("callback_text")
         callback_text = raw_callback_text.strip() if isinstance(raw_callback_text, str) else None
         if not callback_text:
             callback_text = None
+
+        if mask_file_id is not None and not reference_file_ids:
+            return {"error": "使用 mask_file_id 局部改图时，必须至少提供一张底图（reference_file_ids）"}
 
         row = await pool.fetchrow(
             """
@@ -446,6 +542,14 @@ class ImageGenerationTool(Tool):
         model_name = row["model_name"]
         api_type = row["api_type"] or "openai"
         request_timeout = _request_timeout_from_config(row.get("config"))
+
+        if api_type == "gemini" and _is_imagen_model(model_name) and (reference_file_ids or mask_file_id is not None):
+            return {
+                "error": (
+                    f"当前绑定的 Imagen 模型 ({model_name}) 仅支持纯文生图，不支持参考图或局部改图；"
+                    "请切换到 Gemini 原生多模态生图模型或 OpenAI 图像编辑模型"
+                )
+            }
 
         prov_row = await pool.fetchrow(
             "SELECT base_urls, api_key FROM llm_providers WHERE alias = $1",
@@ -467,9 +571,35 @@ class ImageGenerationTool(Tool):
             )
             return {"error": f"供应商 '{provider_alias}' 未配置 {api_type} Base URL"}
 
+        prepared_refs: list[PreparedImage] = []
+        prepared_mask: PreparedImage | None = None
+        if reference_file_ids or mask_file_id is not None:
+            file_store: FileStore | None = context.get("file_store")
+            if file_store is None:
+                return {"error": "文件存储未初始化，无法读取参考图"}
+            try:
+                prepared_refs = await prepare_reference_images(file_store, reference_file_ids)
+                if mask_file_id is not None:
+                    base_img = prepared_refs[0]
+                    prepared_mask = await prepare_mask_image(
+                        file_store,
+                        mask_file_id,
+                        target_size=(base_img.width, base_img.height),
+                    )
+            except (FileStoreError, ValueError) as exc:
+                return {"error": str(exc)}
+
         api_key = prov_row["api_key"]
         raw_conversation_id = context.get("conversation_id")
         conversation_id = int(raw_conversation_id) if isinstance(raw_conversation_id, int) else None
+        task_params = {
+            "size": size,
+            "aspect_ratio": aspect_ratio,
+            "format": fmt,
+            "quality": quality,
+            "background": background,
+            "deliver": deliver,
+        }
         task_id = await _register_generation_task(
             pool,
             conversation_id=conversation_id,
@@ -478,19 +608,21 @@ class ImageGenerationTool(Tool):
             api_type=api_type,
             prompt=prompt,
             callback_text=callback_text,
-            params={"size": size, "format": fmt, "quality": quality},
+            params=task_params,
+            reference_file_ids=reference_file_ids,
+            mask_file_id=mask_file_id,
         )
 
         logger.info(
             "generate_image: dispatching async task %s provider=%s (%s) "
-            "model=%s size=%s fmt=%s quality=%s prompt[:60]=%r",
+            "model=%s refs=%d mask=%s deliver=%s prompt[:60]=%r",
             task_id,
             provider_alias,
             api_type,
             model_name,
-            size,
-            fmt,
-            quality,
+            len(prepared_refs),
+            mask_file_id,
+            deliver,
             prompt[:60],
         )
 
@@ -506,8 +638,13 @@ class ImageGenerationTool(Tool):
                 callback_text=callback_text,
                 request_timeout=request_timeout,
                 size=size,
+                aspect_ratio=aspect_ratio,
                 fmt=fmt,
                 quality=quality,
+                background=background,
+                deliver=deliver,
+                prepared_refs=prepared_refs,
+                prepared_mask=prepared_mask,
                 context=context,
             ), name=task_id)
 
@@ -515,6 +652,9 @@ class ImageGenerationTool(Tool):
             "status": "generating",
             "task_id": task_id,
             "prompt": prompt,
+            "reference_file_ids": reference_file_ids,
+            "mask_file_id": mask_file_id,
+            "deliver": deliver,
             "callback_text": callback_text,
             "request_timeout": request_timeout,
         }
@@ -530,8 +670,28 @@ class ImageGenerationTool(Tool):
         quality: str = _DEFAULT_QUALITY,
         request_timeout: int = _DEFAULT_REQUEST_TIMEOUT,
         *,
+        background: str = _DEFAULT_BACKGROUND,
+        prepared_refs: list[PreparedImage] | None = None,
+        prepared_mask: PreparedImage | None = None,
         provider_alias: str = "",
     ) -> tuple[str | None, str | None]:
+        refs = prepared_refs or []
+        if refs or prepared_mask is not None:
+            return await self._call_openai_edits(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                size=size,
+                fmt=fmt,
+                quality=quality,
+                background=background,
+                prepared_refs=refs,
+                prepared_mask=prepared_mask,
+                request_timeout=request_timeout,
+                provider_alias=provider_alias,
+            )
+
         url = f"{base_url.rstrip('/')}/images/generations"
         payload: dict[str, Any] = {
             "model": model,
@@ -541,6 +701,8 @@ class ImageGenerationTool(Tool):
             "format": fmt,
             "quality": quality,
         }
+        if background and background != "auto":
+            payload["background"] = background
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -565,6 +727,71 @@ class ImageGenerationTool(Tool):
                 raise RuntimeError("OpenAI images API returned no image data")
             return item.get("url"), item.get("b64_json")
 
+    async def _call_openai_edits(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        size: str,
+        fmt: str,
+        quality: str,
+        background: str,
+        prepared_refs: list[PreparedImage],
+        prepared_mask: PreparedImage | None,
+        request_timeout: int,
+        provider_alias: str,
+    ) -> tuple[str | None, str | None]:
+        url = f"{base_url.rstrip('/')}/images/edits"
+        form = aiohttp.FormData()
+        form.add_field("model", model)
+        form.add_field("prompt", prompt)
+        form.add_field("n", "1")
+        if size and size != "auto":
+            form.add_field("size", size)
+        if quality and quality != "auto":
+            form.add_field("quality", quality)
+        if background and background != "auto":
+            form.add_field("background", background)
+        if fmt:
+            form.add_field("output_format", fmt)
+
+        image_field = "image" if len(prepared_refs) == 1 else "image[]"
+        for ref in prepared_refs:
+            form.add_field(image_field, ref.data, filename=ref.filename, content_type=ref.mime_type)
+        if prepared_mask is not None:
+            form.add_field("mask", prepared_mask.data, filename=prepared_mask.filename, content_type="image/png")
+
+        headers = {"Authorization": f"Bearer {api_key}"}
+        logger.debug(
+            "generate_image: POST %s (model=%s refs=%d mask=%s)",
+            url,
+            model,
+            len(prepared_refs),
+            bool(prepared_mask),
+        )
+        async with (
+            observability.model_call(slot="image", provider=provider_alias, model=model, api_type="openai") as call,
+            aiohttp.ClientSession() as session,
+            session.post(
+                url,
+                data=form,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=request_timeout),
+            ) as resp,
+        ):
+            if resp.status >= 400:
+                body = (await resp.text())[:500]
+                raise RuntimeError(f"OpenAI images/edits failed (HTTP {resp.status}): {body}")
+            data = await resp.json()
+            call.usage = observability.api_usage(data, "openai")
+
+            item = (data.get("data") or [{}])[0]
+            if not item.get("url") and not item.get("b64_json"):
+                raise RuntimeError("OpenAI images/edits API returned no image data")
+            return item.get("url"), item.get("b64_json")
+
     async def _call_gemini(
         self,
         base_url: str,
@@ -576,7 +803,145 @@ class ImageGenerationTool(Tool):
         quality: str = _DEFAULT_QUALITY,
         request_timeout: int = _DEFAULT_REQUEST_TIMEOUT,
         *,
+        aspect_ratio: str = _DEFAULT_ASPECT_RATIO,
+        background: str = _DEFAULT_BACKGROUND,
+        prepared_refs: list[PreparedImage] | None = None,
+        prepared_mask: PreparedImage | None = None,
         provider_alias: str = "",
+    ) -> tuple[str | None, str | None]:
+        if _is_imagen_model(model):
+            return await self._call_gemini_imagen(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                size=size,
+                fmt=fmt,
+                quality=quality,
+                request_timeout=request_timeout,
+                provider_alias=provider_alias,
+            )
+        return await self._call_gemini_content(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            prompt=prompt,
+            size=size,
+            aspect_ratio=aspect_ratio,
+            background=background,
+            prepared_refs=prepared_refs or [],
+            prepared_mask=prepared_mask,
+            request_timeout=request_timeout,
+            provider_alias=provider_alias,
+        )
+
+    async def _call_gemini_content(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        size: str,
+        aspect_ratio: str,
+        background: str,
+        prepared_refs: list[PreparedImage],
+        prepared_mask: PreparedImage | None,
+        request_timeout: int,
+        provider_alias: str,
+    ) -> tuple[str | None, str | None]:
+        gemini_base = base_url.strip().rstrip("/")
+        url = f"{gemini_base}/models/{model}:generateContent"
+
+        parts: list[dict[str, Any]] = []
+        for ref in prepared_refs:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": ref.mime_type,
+                        "data": base64.b64encode(ref.data).decode("ascii"),
+                    }
+                }
+            )
+        text_prompt = prompt
+        if prepared_mask is not None:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": prepared_mask.mime_type,
+                        "data": base64.b64encode(prepared_mask.data).decode("ascii"),
+                    }
+                }
+            )
+            text_prompt = (
+                "The last attached image is an alpha inpainting mask for the first image: "
+                "modify only the transparent region of the mask and preserve all opaque areas unchanged.\n"
+                f"{text_prompt}"
+            )
+        if background == "transparent" and "transparent" not in text_prompt.lower():
+            text_prompt = f"{text_prompt}\nUse a clean transparent background."
+        parts.append({"text": text_prompt})
+
+        gen_config: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+        image_config = _resolve_gemini_image_config(size, aspect_ratio)
+        if image_config:
+            gen_config["imageConfig"] = image_config
+
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_config,
+        }
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        logger.debug(
+            "generate_image: POST %s (model=%s refs=%d mask=%s)",
+            url,
+            model,
+            len(prepared_refs),
+            bool(prepared_mask),
+        )
+        async with (
+            observability.model_call(slot="image", provider=provider_alias, model=model, api_type="gemini") as call,
+            aiohttp.ClientSession() as session,
+            session.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=request_timeout),
+            ) as resp,
+        ):
+            if resp.status != 200:
+                body = (await resp.text())[:500]
+                raise RuntimeError(f"Gemini generateContent image API failed (HTTP {resp.status}): {body}")
+            data = await resp.json()
+            call.usage = observability.api_usage(data, "gemini")
+
+            text_notes: list[str] = []
+            for candidate in data.get("candidates") or []:
+                content = candidate.get("content") or {}
+                for part in content.get("parts") or []:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline, dict) and inline.get("data"):
+                        mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+                        if not mime or mime.startswith("image/"):
+                            return None, str(inline["data"])
+                    if isinstance(part.get("text"), str) and part["text"].strip():
+                        text_notes.append(part["text"].strip())
+
+            detail = f": {' '.join(text_notes)[:200]}" if text_notes else ""
+            raise RuntimeError(f"Gemini generateContent returned no image{detail}")
+
+    async def _call_gemini_imagen(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        size: str,
+        fmt: str,
+        quality: str,
+        request_timeout: int,
+        provider_alias: str,
     ) -> tuple[str | None, str | None]:
         gemini_base = base_url.strip().rstrip("/")
         url = f"{gemini_base}/models/{model}:generateImages"
@@ -726,11 +1091,17 @@ async def _generate_and_send(
     fmt: str,
     quality: str,
     context: dict[str, Any],
+    aspect_ratio: str = _DEFAULT_ASPECT_RATIO,
+    background: str = _DEFAULT_BACKGROUND,
+    deliver: bool = True,
+    prepared_refs: list[PreparedImage] | None = None,
+    prepared_mask: PreparedImage | None = None,
     provider_alias: str = "",
 ) -> None:
-    """后台 task：调 API → FileStore 落盘 → 按 file_id 发图 → VLM 描述 → 更新记录。"""
+    """后台 task：调 API → FileStore 落盘 → 可选按 file_id 发图 → VLM 描述 → 更新记录。"""
     tool = ImageGenerationTool()
     pool = context["pool"]
+    refs = prepared_refs or []
 
     try:
         if api_type == "gemini":
@@ -743,6 +1114,10 @@ async def _generate_and_send(
                 fmt,
                 quality,
                 request_timeout,
+                aspect_ratio=aspect_ratio,
+                background=background,
+                prepared_refs=refs,
+                prepared_mask=prepared_mask,
                 provider_alias=provider_alias,
             )
         else:
@@ -755,6 +1130,9 @@ async def _generate_and_send(
                 fmt,
                 quality,
                 request_timeout,
+                background=background,
+                prepared_refs=refs,
+                prepared_mask=prepared_mask,
                 provider_alias=provider_alias,
             )
     except Exception as e:
@@ -786,7 +1164,7 @@ async def _generate_and_send(
     store = context["store"]
     file_store: FileStore | None = context.get("file_store")
     conversation_id = context.get("conversation_id")
-    if not isinstance(conversation_id, int):
+    if deliver and not isinstance(conversation_id, int):
         logger.warning("generate_image: current conversation id is missing")
         await _complete_generation_task(pool, task_id, ok=False, error="current conversation id is missing")
         return
@@ -816,57 +1194,71 @@ async def _generate_and_send(
         await _complete_generation_task(pool, task_id, ok=False, error=f"failed to store image: {e}")
         return
 
-    try:
-        if stored_file is not None:
-            initial_image_meta: dict[str, Any] = {"file_id": stored_file.id, "status": "completed"}
-            if stored_file.phash:
-                initial_image_meta["hash"] = stored_file.phash
-            sent = await message_service.send_message(
-                SendMessageRequest(
-                    conversation_id=conversation_id,
-                    attachment_ids=(stored_file.id,),
-                    metadata={"images": [initial_image_meta]},
-                )
-            )
-        else:
-            if image_b64:
-                image_segment = {"type": "image", "data": {"base64": image_b64}}
-            else:
-                image_segment = {"type": "image", "data": {"url": image_url}}
-            sent = await message_service.send_message(
-                SendMessageRequest(conversation_id=conversation_id, inline_media=(image_segment,))
-            )
-    except Exception as e:
-        logger.exception("generate_image: failed to send image")
-        await _complete_generation_task(
-            pool,
-            task_id,
-            ok=False,
-            file_id=stored_file.id if stored_file else None,
-            error=f"failed to send image: {e}",
-        )
-        return
-
-    message_id = sent.message_id
-    logger.info(
-        "generate_image: image sent (message_id=%s, file_id=%s, conversation_id=%s)",
-        message_id,
-        stored_file.id if stored_file else None,
-        conversation_id,
-    )
-
+    message_id: int | None = None
     callback_message_id: int | None = None
     callback_error: str | None = None
-    if callback_text:
+    if deliver:
+        assert isinstance(conversation_id, int)
+        generation_meta = {
+            "task_id": task_id,
+            "model": model_name,
+            "prompt": prompt,
+            "reference_file_ids": [r.file_id for r in refs],
+            "mask_file_id": prepared_mask.file_id if prepared_mask else None,
+        }
         try:
-            callback_message_id = await _send_callback_text(
-                message_service=message_service,
-                conversation_id=conversation_id,
-                callback_text=callback_text,
-            )
+            if stored_file is not None:
+                initial_image_meta: dict[str, Any] = {"file_id": stored_file.id, "status": "completed"}
+                if stored_file.phash:
+                    initial_image_meta["hash"] = stored_file.phash
+                sent = await message_service.send_message(
+                    SendMessageRequest(
+                        conversation_id=conversation_id,
+                        attachment_ids=(stored_file.id,),
+                        metadata={"images": [initial_image_meta], "generation": generation_meta},
+                    )
+                )
+            else:
+                if image_b64:
+                    image_segment = {"type": "image", "data": {"base64": image_b64}}
+                else:
+                    image_segment = {"type": "image", "data": {"url": image_url}}
+                sent = await message_service.send_message(
+                    SendMessageRequest(
+                        conversation_id=conversation_id,
+                        inline_media=(image_segment,),
+                        metadata={"generation": generation_meta},
+                    )
+                )
         except Exception as e:
-            callback_error = f"failed to send callback text: {e}"
-            logger.exception("generate_image: failed to send callback text")
+            logger.exception("generate_image: failed to send image")
+            await _complete_generation_task(
+                pool,
+                task_id,
+                ok=False,
+                file_id=stored_file.id if stored_file else None,
+                error=f"failed to send image: {e}",
+            )
+            return
+
+        message_id = sent.message_id
+        logger.info(
+            "generate_image: image sent (message_id=%s, file_id=%s, conversation_id=%s)",
+            message_id,
+            stored_file.id if stored_file else None,
+            conversation_id,
+        )
+
+        if callback_text:
+            try:
+                callback_message_id = await _send_callback_text(
+                    message_service=message_service,
+                    conversation_id=conversation_id,
+                    callback_text=callback_text,
+                )
+            except Exception as e:
+                callback_error = f"failed to send callback text: {e}"
+                logger.exception("generate_image: failed to send callback text")
 
     await _complete_generation_task(
         pool,
@@ -902,14 +1294,15 @@ async def _generate_and_send(
                         prev_description=entry.get("description", ""),
                     )
                     await update_cache_after_explore(pool, hash_str, description)
-                    meta_item: dict[str, Any] = {
-                        "hash": hash_str,
-                        "description": description,
-                        "status": "completed",
-                    }
-                    if stored_file is not None:
-                        meta_item["file_id"] = stored_file.id
-                    await store.update_image_metadata(message_id, [meta_item])
+                    if message_id is not None:
+                        meta_item: dict[str, Any] = {
+                            "hash": hash_str,
+                            "description": description,
+                            "status": "completed",
+                        }
+                        if stored_file is not None:
+                            meta_item["file_id"] = stored_file.id
+                        await store.update_image_metadata(message_id, [meta_item])
                     logger.info(
                         "generate_image: VLM described image (file_id=%s, hash=%s, desc[:80]=%r)",
                         stored_file.id if stored_file else None,

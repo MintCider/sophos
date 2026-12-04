@@ -111,7 +111,7 @@ class ResourceUsageTests(unittest.IsolatedAsyncioTestCase):
             'usageMetadata': {'promptTokenCount': 20, 'candidatesTokenCount': 80,
                               'thoughtsTokenCount': 10, 'totalTokenCount': 110},
         })]
-        await ImageGenerationTool()._call_gemini(self.base, 'key', 'model', 'draw')
+        await ImageGenerationTool()._call_gemini(self.base, 'key', 'imagen-3.0', 'draw')
         call = self.calls('llm_usage')[0]
         self.assertEqual(call[6:8], (20, 90))
         self.assertEqual(call[10:12], (10, 110))
