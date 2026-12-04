@@ -58,7 +58,7 @@ def collector_actor_workflow() -> WorkflowDefinition:
                 model=ModelPolicy(slot="default", require_tool_call=True),
                 tools=ToolPolicy(
                     include_categories=("output",),
-                    include_names=("list_image_assets", "check_image_queue", "view_image"),
+                    include_names=("list_image_assets", "check_image_queue", "view_image", "view_avatar"),
                 ),
                 cache=CachePolicy(scope="conversation"),
                 input_ports=(PortSpec("collected"),),

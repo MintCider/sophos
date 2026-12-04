@@ -28,6 +28,7 @@ from sophos.agent import (
 from sophos.agent.config import load_active_workflow
 from sophos.agent.runs import get_run_tracker
 from sophos.agent.workflow import NodeSpec
+from sophos.avatars import AvatarService, build_avatar_change_notice
 from sophos.commands import (
     CommandContext,
     handle_bot_command,
@@ -58,6 +59,7 @@ from sophos.memory.profile import build_core_profile_block, build_user_profile_b
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
+from sophos.tools.avatars import AVATAR_TOOLS
 from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS
 from sophos.tools.image_assets import IMAGE_ASSET_TOOLS
 from sophos.tools.image_gen import IMAGE_GEN_TOOLS
@@ -92,6 +94,7 @@ class PipelineContext:
     provider_mgr: ProviderManager
     session: aiohttp.ClientSession
     file_store: FileStore | None = None
+    avatar_service: AvatarService | None = None
 
     # ── 可变状态（stage 间共享）──
     state: dict[str, Any] = field(default_factory=dict)
@@ -106,6 +109,7 @@ class PipelineContext:
         provider_mgr: ProviderManager,
         session: aiohttp.ClientSession,
         file_store: FileStore | None = None,
+        avatar_service: AvatarService | None = None,
     ) -> "PipelineContext":
         """从适配器规范化消息构建内部上下文。"""
         segments = message.segments
@@ -123,6 +127,7 @@ class PipelineContext:
             provider_mgr=provider_mgr,
             session=session,
             file_store=file_store,
+            avatar_service=avatar_service,
         )
 
 
@@ -327,6 +332,7 @@ def _get_registry() -> ToolRegistry:
             + CONVERSATION_ADMIN_TOOLS
             + MEMORY_TOOLS
             + VISION_TOOLS
+            + AVATAR_TOOLS
             + WEB_TOOLS
             + IMAGE_GEN_TOOLS
             + IMAGE_ASSET_TOOLS
@@ -462,6 +468,19 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
     except Exception:
         logger.warning("Failed to build recent global block", exc_info=True)
 
+    # ── 头像变动被动提醒（仅在下次正常回复时置于尾部）──
+    try:
+        avatar_notice = await build_avatar_change_notice(
+            get_pool(),
+            conversation_id=ctx.conversation_id,
+            recent_rows=recent_rows,
+            self_user_id=ctx.self_user_id,
+        )
+        if avatar_notice:
+            turn_blocks.append(avatar_notice)
+    except Exception:
+        logger.warning("Failed to build avatar change notice", exc_info=True)
+
     prompt_values["context_blocks"] = "\n---\n".join(static_system_blocks)
     messages.append({"role": "user", "content": format_turn_runtime_block(prompt_values, turn_blocks)})
     prompt_versions: dict[str, int | None] = {}
@@ -558,6 +577,7 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         "provider_mgr": ctx.provider_mgr,
         "pool": get_pool(),
         "file_store": getattr(ctx, "file_store", None),
+        "avatar_service": getattr(ctx, "avatar_service", None),
     }
     if memory_store:
         tool_context["memory_store"] = memory_store

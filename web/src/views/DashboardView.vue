@@ -3,6 +3,8 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { NAlert, NButton, NDrawer, NDrawerContent, NSelect, NSpin, NTag } from 'naive-ui'
 import { Activity, ArrowUpRight, Bot, Check, ChevronRight, CircleAlert, Cpu, MessageSquare, Radio, RefreshCw, Zap } from 'lucide-vue-next'
 import { getConversations, getRecords, getStats, type RecordKind, type StatsData, type StatsRange, type StatsRecord } from '@/api/stats'
+import SubjectAvatar from '@/components/SubjectAvatar.vue'
+import { createAvatarOptionRenderer, type AvatarSelectOption } from '@/components/avatarSelect'
 
 const range = ref<StatsRange>('today')
 const conversation = ref('all')
@@ -12,7 +14,8 @@ const ranges: { label: string; value: StatsRange }[] = [{ label: '今天', value
 const data = ref<StatsData | null>(null)
 const loading = ref(false)
 const loadError = ref('')
-const conversationOptions = ref([{ label: '全部会话', value: 'all' }])
+const conversationOptions = ref<AvatarSelectOption[]>([{ label: '全部会话', value: 'all' }])
+const renderConversationOption = createAvatarOptionRenderer('conversation', { size: 20, skipValues: ['all'] })
 const records = ref<StatsRecord[]>([])
 const recordsLoading = ref(false)
 const recordsError = ref('')
@@ -32,7 +35,10 @@ async function load() {
     ])
     if (current.signal.aborted) return
     data.value = stats.data
-    conversationOptions.value = [{ label: '全部会话', value: 'all' }, ...conversations.data.items.map(c => ({ label: c.name, value: String(c.id) }))]
+    conversationOptions.value = [
+      { label: '全部会话', value: 'all' },
+      ...conversations.data.items.map(c => ({ label: c.name, value: String(c.id), avatarId: c.id, avatarName: c.name })),
+    ]
     loadError.value = ''
   } catch {
     if (!current.signal.aborted) loadError.value = '统计加载失败，请重试。已有数据未更新。'
@@ -133,7 +139,7 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
         <div class="segmented" aria-label="时间范围">
           <button v-for="item in ranges" :key="item.value" :class="{ active: range === item.value }" :aria-pressed="range === item.value" @click="range = item.value">{{ item.label }}</button>
         </div>
-        <NSelect v-model:value="conversation" :options="conversationOptions" class="conversation-select" aria-label="筛选会话" />
+        <NSelect v-model:value="conversation" :options="conversationOptions" :render-label="renderConversationOption" filterable class="conversation-select" aria-label="筛选会话" />
         <NButton quaternary circle :loading="loading" aria-label="刷新统计" @click="load"><template #icon><RefreshCw :size="16" /></template></NButton>
       </div>
     </header>
@@ -209,7 +215,7 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
         <table>
           <thead><tr><th>会话</th><th>收到消息</th><th>Bot 发言</th><th>Token 用量</th><th>最近活跃</th><th><span class="sr-only">操作</span></th></tr></thead>
           <tbody><tr v-for="group in rows" :key="group.id">
-            <td><span class="group-name"><span class="avatar" :style="{ background: `${group.color}20`, color: group.color }">{{ group.initials }}</span>{{ group.name }}</span></td>
+            <td><span class="group-name"><SubjectAvatar type="conversation" :id="group.id" :name="group.name" :size="28" />{{ group.name }}</span></td>
             <td>{{ format(group.messages) }}</td><td>{{ format(group.replies) }}</td>
             <td><span class="table-usage"><span>{{ compact(group.tokens) }}</span><span class="mini-track"><span :style="{ width: `${totals.tokens ? group.tokens / totals.tokens * 100 : 0}%` }" /></span></span></td>
             <td class="muted">{{ group.active }}</td>
@@ -295,7 +301,7 @@ button:focus-visible, .bar-group:focus-visible { outline: 2px solid var(--accent
 .page-header, .heading, .filters, .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .filters { flex-wrap: wrap; }
 .heading { justify-content: flex-start; }
-.conversation-select { width: 160px; }
+.conversation-select { width: 210px; }
 .segmented { display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: rgba(120, 110, 155, .05); flex-shrink: 0; }
 .segmented button { border: 0; border-radius: 6px; padding: 5px 14px; background: transparent; color: var(--muted); font-size: 13px; transition: background .15s; }
 .segmented button.active { background: var(--glass-bg-heavy); color: var(--accent); box-shadow: 0 1px 4px #00000009; }

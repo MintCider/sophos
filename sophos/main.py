@@ -15,6 +15,7 @@ from aiohttp import web
 from sophos import observability, permission, prompts, runtime_config, search_providers
 from sophos.adapter_router import AdapterRouter
 from sophos.api import create_app
+from sophos.avatars import AvatarService, run_avatar_refresh_loop
 from sophos.cleanup import run_cleanup_loop
 from sophos.config import settings
 from sophos.db import close_db, init_db
@@ -45,13 +46,21 @@ async def handle_event(
     session: aiohttp.ClientSession,
     memory_store: MemoryStore | None = None,
     file_store: FileStore | None = None,
+    avatar_service: AvatarService | None = None,
 ) -> None:
     """Normalize and process one platform event through the core pipeline."""
     message = await adapter.normalize_event(event)
     if message is None:
         return
     ctx = PipelineContext.from_event(
-        message, adapter, message_service, store, provider_mgr, session, file_store=file_store
+        message,
+        adapter,
+        message_service,
+        store,
+        provider_mgr,
+        session,
+        file_store=file_store,
+        avatar_service=avatar_service,
     )
     if memory_store is not None:
         ctx.state["memory_store"] = memory_store
@@ -68,6 +77,7 @@ async def ws_loop(
     provider_mgr: ProviderManager,
     memory_store: MemoryStore | None = None,
     file_store: FileStore | None = None,
+    avatar_service: AvatarService | None = None,
 ) -> None:
     """连接 OneBot 11 WebSocket（NapCat、SnowLuma 等）并持续监听消息。"""
     ws_url = settings.onebot_ws_url
@@ -114,6 +124,7 @@ async def ws_loop(
             session,
             memory_store=memory_store,
             file_store=file_store,
+            avatar_service=avatar_service,
         )
 
     async with aiohttp.ClientSession() as session:
@@ -167,6 +178,7 @@ async def start() -> None:
     store = MessageStore(pool)
     platform_store = PlatformStore(pool)
     router = AdapterRouter()
+    avatar_service = AvatarService(pool, file_store, adapter_router=router)
     message_service = MessageService(store, platform_store, router, file_store=file_store)
     interrupted = await store.fail_interrupted_enrichments()
     if interrupted:
@@ -197,6 +209,7 @@ async def start() -> None:
         tool_registry=_get_registry(),
         adapter_router=router,
         file_store=file_store,
+        avatar_service=avatar_service,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -204,8 +217,9 @@ async def start() -> None:
     await site.start()
     logger.info("API server listening on %s:%d", settings.api_host, settings.api_port)
 
-    # 启动后台数据清理任务
+    # 启动后台数据清理与头像增量刷新任务
     cleanup_task = asyncio.create_task(run_cleanup_loop(pool, file_store=file_store))
+    avatar_task = asyncio.create_task(run_avatar_refresh_loop(avatar_service))
 
     try:
         await ws_loop(
@@ -216,8 +230,10 @@ async def start() -> None:
             provider_mgr,
             memory_store=memory_store,
             file_store=file_store,
+            avatar_service=avatar_service,
         )
     finally:
+        avatar_task.cancel()
         cleanup_task.cancel()
         await runner.cleanup()
         await provider_mgr.close()

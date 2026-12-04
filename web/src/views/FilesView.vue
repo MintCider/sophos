@@ -28,6 +28,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
+import SubjectAvatar from '@/components/SubjectAvatar.vue'
 
 type AssetKind = 'persona' | 'subject' | 'style' | 'mask' | 'other'
 
@@ -427,9 +428,11 @@ onMounted(() => void refreshAll())
       </NCard>
 
       <NCard size="small" class="stat-card">
-        <div class="stat-label">持久参考素材</div>
+        <div class="stat-label">受保护文件</div>
         <div class="stat-value">{{ formatBytes(pinnedTotal.bytes) }}</div>
-        <div class="stat-meta">{{ pinnedTotal.count }} 个受保护文件</div>
+        <div class="stat-meta">
+          共 {{ pinnedTotal.count }} 个 · 素材 {{ stats.pinned.image_assets?.count ?? 0 }} · 头像 {{ stats.pinned.avatars?.count ?? 0 }}
+        </div>
       </NCard>
 
       <NCard size="small" class="stat-card">
@@ -548,6 +551,10 @@ onMounted(() => void refreshAll())
                   </NTag>
                   <NTag v-if="g.params?.slot" size="tiny" :bordered="false" type="primary">{{ g.params.slot }}</NTag>
                   <NTag v-if="g.file_id" size="tiny" :bordered="false">#f{{ g.file_id }}</NTag>
+                  <span v-if="g.conversation_id" class="conv-badge">
+                    <SubjectAvatar type="conversation" :id="g.conversation_id" :size="16" />
+                    <span>#{{ g.conversation_id }}</span>
+                  </span>
                   <NText depth="3" class="meta-text">{{ g.provider_alias }} / {{ g.model_name }}</NText>
                   <NText depth="3" class="meta-text">{{ formatTime(g.created_at) }}</NText>
                 </div>
@@ -1005,6 +1012,14 @@ onMounted(() => void refreshAll())
   gap: 6px;
   font-size: 0.86rem;
   font-weight: 500;
+}
+
+.conv-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  opacity: 0.85;
 }
 
 .modal-actions {

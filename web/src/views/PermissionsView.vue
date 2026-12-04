@@ -22,6 +22,8 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
 import api from '@/api'
+import SubjectAvatar from '@/components/SubjectAvatar.vue'
+import { createAvatarOptionRenderer } from '@/components/avatarSelect'
 
 // ── 类型 ──
 
@@ -148,12 +150,29 @@ const availableToolOptions = computed(() => (
 const userOptions = computed(() => users.value.map(user => ({
   value: user.user_id,
   label: `${user.display_name || '未命名用户'} (#${user.user_id})${user.roles.includes('master') ? ' [Master]' : ''}`,
+  avatarId: user.user_id,
+  avatarName: user.display_name || `用户${user.user_id}`,
 })))
 
 const conversationOptions = computed(() => conversations.value.map(conversation => ({
   value: String(conversation.conversation_id),
   label: `${conversation.display_name || conversation.kind} (#${conversation.conversation_id}, ${conversation.platform})`,
+  avatarId: conversation.conversation_id,
+  avatarName: conversation.display_name || conversation.kind,
 })))
+
+const renderUserOption = createAvatarOptionRenderer('user', { size: 22 })
+const renderConversationOption = createAvatarOptionRenderer('conversation', { size: 22 })
+
+function conversationName(conversationId: number) {
+  const conversation = conversations.value.find(item => item.conversation_id === conversationId)
+  return conversation?.display_name || conversation?.kind || `#${conversationId}`
+}
+
+function userName(userId: number) {
+  const user = users.value.find(item => item.user_id === userId)
+  return user?.display_name || `用户${userId}`
+}
 
 function conversationLabel(conversationId: number) {
   const conversation = conversations.value.find(item => item.conversation_id === conversationId)
@@ -500,6 +519,12 @@ onMounted(() => {
           >
             <div class="perm-card__top">
               <div class="perm-card__info">
+                <SubjectAvatar
+                  type="conversation"
+                  :id="scope.scope_id"
+                  :name="conversationName(scope.scope_id)"
+                  :size="28"
+                />
                 <NTag :type="scopeTagType(scope.scope_type)" size="small" round :bordered="false">
                   {{ scopeLabel(scope.scope_type) }}
                 </NTag>
@@ -597,13 +622,24 @@ onMounted(() => {
             class="grant-row glass-panel-heavy"
           >
             <div class="grant-info">
+              <SubjectAvatar type="user" :id="g.user_id" :name="userName(g.user_id)" :size="26" />
               <span class="grant-user">{{ userLabel(g.user_id) }}</span>
               <NTag
+                v-if="g.scope_type === 'global'"
                 size="small" round :bordered="false"
                 :type="scopeTagType(g.scope_type)"
               >
-                {{ scopeLabel(g.scope_type) }}{{ g.scope_type !== 'global' ? `:${g.scope_id}` : '' }}
+                {{ scopeLabel(g.scope_type) }}
               </NTag>
+              <span v-else class="scope-chip">
+                <SubjectAvatar
+                  type="conversation"
+                  :id="g.scope_id"
+                  :name="conversationName(g.scope_id)"
+                  :size="18"
+                />
+                <span>{{ conversationLabel(g.scope_id) }}</span>
+              </span>
               <NTag size="small" round>{{ g.permission }}</NTag>
             </div>
             <NPopconfirm @positive-click="revokeGrant(g)">
@@ -640,13 +676,24 @@ onMounted(() => {
           >
             <div class="perm-card__top">
               <div class="perm-card__info">
+                <SubjectAvatar type="user" :id="p.user_id" :name="userName(p.user_id)" :size="28" />
                 <span class="policy-user">{{ userLabel(p.user_id) }}</span>
                 <NTag
+                  v-if="p.scope_type === 'global'"
                   size="small" round :bordered="false"
                   :type="scopeTagType(p.scope_type)"
                 >
-                  {{ scopeLabel(p.scope_type) }}{{ p.scope_type !== 'global' ? `:${p.scope_id}` : '' }}
+                  {{ scopeLabel(p.scope_type) }}
                 </NTag>
+                <span v-else class="scope-chip">
+                  <SubjectAvatar
+                    type="conversation"
+                    :id="p.scope_id"
+                    :name="conversationName(p.scope_id)"
+                    :size="18"
+                  />
+                  <span>{{ conversationLabel(p.scope_id) }}</span>
+                </span>
               </div>
               <NButton
                 quaternary circle size="small"
@@ -709,10 +756,11 @@ onMounted(() => {
             <NSelect v-model:value="scopeForm.scope_type" :options="SESSION_SCOPE_TYPES" />
           </label>
           <label class="field-label">
-            <span>内部会话 ID</span>
+            <span>内部会话</span>
             <NSelect
               v-model:value="scopeForm.scope_id"
               :options="conversationOptions"
+              :render-label="renderConversationOption"
               filterable
               placeholder="选择内部会话"
             />
@@ -737,17 +785,24 @@ onMounted(() => {
         <div class="drawer-form">
           <label class="field-label">
             <span>统一用户</span>
-            <NSelect v-model:value="grantForm.user_id" :options="userOptions" filterable />
+            <NSelect
+              v-model:value="grantForm.user_id"
+              :options="userOptions"
+              :render-label="renderUserOption"
+              filterable
+              placeholder="选择用户"
+            />
           </label>
           <label class="field-label">
             <span>作用域</span>
             <NSelect v-model:value="grantForm.scope_type" :options="SCOPE_TYPES" />
           </label>
           <label v-if="grantForm.scope_type !== 'global'" class="field-label">
-            <span>内部会话 ID</span>
+            <span>内部会话</span>
             <NSelect
               v-model:value="grantForm.scope_id"
               :options="conversationOptions"
+              :render-label="renderConversationOption"
               filterable
               placeholder="选择内部会话"
             />
@@ -772,17 +827,24 @@ onMounted(() => {
         <div class="drawer-form">
           <label class="field-label">
             <span>统一用户</span>
-            <NSelect v-model:value="policyForm.user_id" :options="userOptions" filterable />
+            <NSelect
+              v-model:value="policyForm.user_id"
+              :options="userOptions"
+              :render-label="renderUserOption"
+              filterable
+              placeholder="选择用户"
+            />
           </label>
           <label class="field-label">
             <span>作用域</span>
             <NSelect v-model:value="policyForm.scope_type" :options="SCOPE_TYPES" />
           </label>
           <label v-if="policyForm.scope_type !== 'global'" class="field-label">
-            <span>内部会话 ID</span>
+            <span>内部会话</span>
             <NSelect
               v-model:value="policyForm.scope_id"
               :options="conversationOptions"
+              :render-label="renderConversationOption"
               filterable
               placeholder="选择内部会话"
             />
@@ -920,8 +982,19 @@ onMounted(() => {
 .perm-card__info {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+}
+
+.scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  background: rgba(115, 164, 220, 0.14);
+  font-size: 0.82rem;
 }
 
 .perm-card__actions {
@@ -987,6 +1060,7 @@ onMounted(() => {
 .grant-info {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }

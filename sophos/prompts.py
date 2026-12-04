@@ -109,6 +109,7 @@ _DEFAULT_COLLECTOR = """\
 - web_search：搜索互联网并返回相关结果。
 - web_fetch：读取指定网页的正文。
 - view_image：查看本地 file_id 或网络图片并返回图片描述。
+- view_avatar：查看用户或群聊头像（返回 file_id、画面描述及近期更换记录）。
 - list_image_assets：列出长期保存的参考图片素材（人设图、画风、蒙版等）及其 file_id。
 - check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
@@ -160,6 +161,12 @@ _DEFAULT_VISION_REFINE = (
     "之前对这张图片的描述是：{{prev_description}}\n"
     "请重新审视图片，如果描述准确则保持不变，如果有遗漏或错误请修正。"
     "同样只需描述，不要做进一步补充。"
+)
+
+_DEFAULT_VISION_AVATAR = (
+    "这是一个聊天用户或群聊的头像。"
+    "请用简练的中文描述画面主体、风格、显著特征与整体氛围；如果有文字，请转录文字内容。"
+    "只输出描述本身，不要做多余解释或延伸。"
 )
 
 GROUP_LABELS: dict[str, str] = {
@@ -224,6 +231,13 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         description="复核已有描述时的 system prompt。",
         default=_DEFAULT_VISION_REFINE,
         variables={"prev_description": "上一次的图片描述"},
+    ),
+    PromptSpec(
+        key="vision.avatar",
+        title="头像描述",
+        group="vision",
+        description="按需解读用户或群聊头像时的 system prompt。",
+        default=_DEFAULT_VISION_AVATAR,
     ),
 )
 

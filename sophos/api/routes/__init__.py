@@ -1,6 +1,7 @@
 """路由汇总。"""
 
 from sophos.api.routes.auth import routes as auth_routes
+from sophos.api.routes.avatars import routes as avatar_routes
 from sophos.api.routes.files import routes as file_routes
 from sophos.api.routes.health import routes as health_routes
 from sophos.api.routes.logs import routes as log_routes
@@ -15,6 +16,7 @@ from sophos.api.routes.workflows import routes as workflow_routes
 
 def setup_routes(app, cors):
     app.router.add_routes(auth_routes)
+    app.router.add_routes(avatar_routes)
     app.router.add_routes(file_routes)
     app.router.add_routes(health_routes)
     app.router.add_routes(log_routes)

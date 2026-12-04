@@ -129,7 +129,7 @@ class _FakeFilePool:
                 "cache_count": len(stored_rows),
                 "cache_bytes": sum(r["size_bytes"] for r in stored_rows),
             }
-        if "JOIN image_assets ref" in q:
+        if "JOIN image_assets ref" in q or "JOIN avatars ref" in q:
             return {"count": 0, "bytes": 0}
         raise AssertionError(f"Unexpected fetchrow SQL: {q}")
 

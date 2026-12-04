@@ -10,6 +10,7 @@ import { Eye, Image, MessageSquare, RotateCcw, Save, Sparkles, Zap } from 'lucid
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import api from '@/api'
+import SubjectAvatar from '@/components/SubjectAvatar.vue'
 
 interface PortSpec {
   port_id: string
@@ -714,7 +715,10 @@ onBeforeUnmount(() => {
           <div v-for="run in runs" :key="run.run_id" class="run-row" :title="run.error ?? ''">
             <span class="run-dot" :class="`run-dot--${run.status}`" />
             <span class="run-row__time">{{ formatTime(run.started_at) }}</span>
-            <span class="run-row__conv">#{{ run.conversation_id }}</span>
+            <span class="run-row__conv">
+              <SubjectAvatar v-if="run.conversation_id" type="conversation" :id="run.conversation_id" :size="16" />
+              #{{ run.conversation_id }}
+            </span>
             <span class="run-row__node">{{ run.status === 'running' ? run.current_node : run.status }}</span>
             <span class="run-row__dur">{{ durationOf(run) }}</span>
           </div>
@@ -1052,6 +1056,12 @@ onBeforeUnmount(() => {
 .run-dot--running {
   background: var(--brand-gradient-start);
   animation: pulse 1s ease-in-out infinite;
+}
+
+.run-row__conv {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .run-dot--completed {

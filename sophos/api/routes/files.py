@@ -10,7 +10,14 @@ from aiohttp import web
 
 from sophos import runtime_config
 from sophos.cleanup import run_file_cleanup
-from sophos.file_store import FileExpiredError, FileMissingError, FileStore, FileStoreError, InvalidImageError
+from sophos.file_store import (
+    PINNED_REF_TABLES,
+    FileExpiredError,
+    FileMissingError,
+    FileStore,
+    FileStoreError,
+    InvalidImageError,
+)
 from sophos.tools.image_assets import ASSET_KINDS, normalize_asset_slug, serialize_image_asset
 
 routes = web.RouteTableDef()
@@ -60,12 +67,17 @@ async def list_files(request: web.Request) -> web.Response:
     if request.query.get("stored_only", "true").lower() in {"1", "true", "yes"}:
         conditions.append("f.stored = true")
 
+    pinned_expr = (
+        " OR ".join(f"EXISTS (SELECT 1 FROM {table} ref WHERE ref.{col} = f.id)" for table, col in PINNED_REF_TABLES)
+        if PINNED_REF_TABLES
+        else "FALSE"
+    )
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     args.append(limit)
     rows = await pool.fetch(
         f"""
         SELECT f.*,
-               EXISTS (SELECT 1 FROM image_assets a WHERE a.file_id = f.id) AS pinned
+               ({pinned_expr}) AS pinned
         FROM files f
         {where}
         ORDER BY f.last_used_at DESC, f.id DESC

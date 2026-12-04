@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -229,6 +229,22 @@ CREATE TABLE image_assets (
     scope_id        BIGINT          NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_AVATARS_TABLE = """\
+CREATE TABLE avatars (
+    id              BIGSERIAL       PRIMARY KEY,
+    subject_type    TEXT            NOT NULL CHECK (subject_type IN ('identity', 'conversation')),
+    subject_id      BIGINT          NOT NULL,
+    sha256          BYTEA           NOT NULL CHECK (length(sha256) = 32),
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
+    description     TEXT,
+    etag            TEXT,
+    last_modified   TEXT,
+    first_seen_at   TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    last_checked_at TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    is_current      BOOLEAN         NOT NULL DEFAULT true
 );
 """
 
@@ -659,6 +675,20 @@ _CREATE_INDEXES = [
     ON image_assets (file_id);
     """,
     """\
+    CREATE UNIQUE INDEX uidx_avatars_current
+    ON avatars (subject_type, subject_id)
+    WHERE is_current;
+    """,
+    """\
+    CREATE INDEX idx_avatars_subject_seen
+    ON avatars (subject_type, subject_id, first_seen_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_avatars_file
+    ON avatars (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -719,6 +749,7 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_FILES_TABLE,
                 _CREATE_ATTACHMENTS_TABLE,
                 _CREATE_IMAGE_ASSETS_TABLE,
+                _CREATE_AVATARS_TABLE,
                 _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,

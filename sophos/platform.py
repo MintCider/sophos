@@ -36,6 +36,7 @@ class Capability(StrEnum):
     CONVERSATION_MUTE_ALL = "conversation.mute_all"
     CONVERSATION_ANNOUNCE = "conversation.announce"
     CONVERSATION_LEAVE = "conversation.leave"
+    AVATAR = "avatar"
 
 
 @dataclass(frozen=True, slots=True)

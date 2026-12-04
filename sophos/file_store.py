@@ -33,7 +33,10 @@ _LOW_WATERMARK_DENOMINATOR = 10
 # Cache-tier tables allow blob eviction (setting files.stored = false).
 # Pinned-tier tables protect files from cache quota eviction.
 CACHE_REF_TABLES: tuple[tuple[str, str], ...] = (("attachments", "file_id"),)
-PINNED_REF_TABLES: tuple[tuple[str, str], ...] = (("image_assets", "file_id"),)
+PINNED_REF_TABLES: tuple[tuple[str, str], ...] = (
+    ("image_assets", "file_id"),
+    ("avatars", "file_id"),
+)
 
 _PILLOW_MIME: dict[str, str] = {
     "JPEG": "image/jpeg",

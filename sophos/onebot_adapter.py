@@ -53,6 +53,7 @@ class OneBot11Adapter:
             Capability.CONVERSATION_MUTE_ALL,
             Capability.CONVERSATION_ANNOUNCE,
             Capability.CONVERSATION_LEAVE,
+            Capability.AVATAR,
         }
     )
 
@@ -510,6 +511,26 @@ class OneBot11Adapter:
             else:
                 raise ValueError(f"unsupported canonical segment type for OneBot: {segment_type}")
         return result
+
+    @staticmethod
+    def resolve_avatar_url(
+        subject_type: str,
+        external_id: str,
+        *,
+        conversation_kind: str | None = None,
+    ) -> str | None:
+        """Return the QQ qlogo avatar URL for a user identity or group conversation."""
+        ext = str(external_id or "").strip()
+        if not ext.isdecimal():
+            return None
+        if subject_type == "identity":
+            return f"https://q1.qlogo.cn/g?b=qq&nk={ext}&s=640"
+        if subject_type == "conversation":
+            if conversation_kind == ConversationKind.GROUP or conversation_kind == "group":
+                return f"https://p.qlogo.cn/gh/{ext}/{ext}/640"
+            if conversation_kind == ConversationKind.DIRECT or conversation_kind == "direct":
+                return f"https://q1.qlogo.cn/g?b=qq&nk={ext}&s=640"
+        return None
 
     @staticmethod
     def _coerce_id(value: str) -> int | str:
