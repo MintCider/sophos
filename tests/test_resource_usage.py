@@ -164,7 +164,7 @@ class ResourceUsageTests(unittest.IsolatedAsyncioTestCase):
             {'base_urls': {'openai': self.base}, 'api_key': 'key'},
         ]))
         with patch('sophos.tools.image_gen._generate_and_send', generate), \
-             patch('sophos.tools.image_gen._register_queue_task', return_value='test-task'):
+             patch('sophos.tools.image_gen._register_generation_task', AsyncMock(return_value='test-task')):
             with observability.scope(run_id='run', response=observability.ResponseTrace()):
                 await ImageGenerationTool().execute({'prompt': 'draw'}, {'pool': pool, 'conversation_id': 42})
             await asyncio.wait_for(finished.wait(), timeout=2)

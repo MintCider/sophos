@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from sophos.file_store import normalize_md5_hex
 from sophos.onebot_api import OneBotAPI
+
+if TYPE_CHECKING:
+    from sophos.file_store import FileStore
 from sophos.platform import (
     AdapterSendRequest,
     AdapterSendResult,
@@ -33,6 +38,7 @@ class OneBot11Adapter:
             Capability.MESSAGE_REPLY,
             Capability.MESSAGE_MENTION,
             Capability.MESSAGE_IMAGE,
+            Capability.MESSAGE_ATTACHMENT,
             Capability.MESSAGE_RECALL,
             Capability.MESSAGE_PIN,
             Capability.MEMBER_LIST,
@@ -58,12 +64,14 @@ class OneBot11Adapter:
         binding_id: int,
         account_id: int,
         self_identity: IdentityRef,
+        file_store: FileStore | None = None,
     ) -> None:
         self.api = api
         self.platform_store = platform_store
         self.binding_id = binding_id
         self.account_id = account_id
         self.self_identity = self_identity
+        self.file_store = file_store
 
     @classmethod
     async def create(
@@ -74,6 +82,7 @@ class OneBot11Adapter:
         self_external_id: str,
         implementation: str,
         display_name: str = "",
+        file_store: FileStore | None = None,
     ) -> OneBot11Adapter:
         """``implementation`` names the binding: message IDs are only meaningful to the
         OneBot implementation (NapCat, SnowLuma, ...) that issued them."""
@@ -98,6 +107,7 @@ class OneBot11Adapter:
             binding_id=binding_id,
             account_id=account_id,
             self_identity=self_identity,
+            file_store=file_store,
         )
 
     async def normalize_event(self, event: dict[str, Any]) -> MessageEvent | None:
@@ -264,14 +274,15 @@ class OneBot11Adapter:
                         }
                     )
             elif segment_type == "image":
-                normalized.append(
-                    {
-                        "type": "image",
-                        "data": {
-                            key: data[key] for key in ("url", "file", "file_id", "summary") if data.get(key) is not None
-                        },
-                    }
-                )
+                image_data = {
+                    key: data[key] for key in ("url", "file", "file_id", "summary") if data.get(key) is not None
+                }
+                content_md5 = normalize_md5_hex(str(data.get("file") or ""))
+                if content_md5:
+                    image_data["content_md5"] = content_md5
+                if data.get("sub_type") in (1, "1") or data.get("summary") == "[动画表情]":
+                    image_data["is_sticker"] = True
+                normalized.append({"type": "image", "data": image_data})
             elif segment_type == "face":
                 normalized.append({"type": "emoji", "data": {"platform": "qq", "external_id": str(data.get("id", ""))}})
             elif segment_type == "record":
@@ -481,12 +492,21 @@ class OneBot11Adapter:
                     raise ValueError(f"user {data['user_id']} has no identity on this account's platform")
                 result.append({"type": "at", "data": {"qq": self._coerce_id(identity.external_user_id)}})
             elif segment_type == "image":
-                if data.get("base64"):
+                if data.get("file_id") is not None:
+                    if self.file_store is None:
+                        raise RuntimeError("OneBot11Adapter requires file_store to send file_id image segments")
+                    raw_bytes = await self.file_store.read(int(data["file_id"]))
+                    ob_data: dict[str, Any] = {"file": f"base64://{base64.b64encode(raw_bytes).decode('ascii')}"}
+                    if data.get("is_sticker"):
+                        ob_data["sub_type"] = 1
+                        ob_data["summary"] = "[动画表情]"
+                    result.append({"type": "image", "data": ob_data})
+                elif data.get("base64"):
                     result.append({"type": "image", "data": {"file": f"base64://{data['base64']}"}})
                 elif data.get("url"):
                     result.append({"type": "image", "data": {"url": str(data["url"])}})
                 else:
-                    raise ValueError("canonical image segment requires base64 or url")
+                    raise ValueError("canonical image segment requires file_id, base64, or url")
             else:
                 raise ValueError(f"unsupported canonical segment type for OneBot: {segment_type}")
         return result

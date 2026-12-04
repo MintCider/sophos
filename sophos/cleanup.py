@@ -1,12 +1,19 @@
 """后台数据清理：按有效行逻辑大小执行聊天记录 / 记忆 LRU 淘汰。"""
 
+from __future__ import annotations
+
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
 from sophos import runtime_config
+
+if TYPE_CHECKING:
+    from sophos.file_store import FileStore
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +22,7 @@ _LOW_WATERMARK_NUMERATOR = 9
 _LOW_WATERMARK_DENOMINATOR = 10
 _BATCH_DIVISOR = 20
 _DEFAULT_INTERVAL_SECONDS = 3600
+_DISK_SWEEP_INTERVAL_SECONDS = 86400
 
 
 @dataclass(frozen=True)
@@ -221,8 +229,30 @@ async def cleanup_memories(pool: asyncpg.Pool, max_bytes: int) -> None:
     await _cleanup_table(pool, "memories", max_bytes)
 
 
-async def run_cleanup_loop(pool: asyncpg.Pool) -> None:
+async def run_file_cleanup(
+    file_store: FileStore,
+    *,
+    include_disk_sweep: bool = False,
+) -> dict[str, Any]:
+    """执行本地文件缓存淘汰、孤儿回收及可选磁盘巡检。"""
+    cache_max = _require_positive_int(
+        runtime_config.get("cleanup_files_cache_max_bytes"),
+        "cleanup_files_cache_max_bytes",
+    )
+    cache = await file_store.evict_cache(cache_max)
+    orphans = await file_store.collect_orphans()
+    result: dict[str, Any] = {"cache": cache, "orphans": orphans}
+    if include_disk_sweep:
+        result["disk_sweep"] = await file_store.sweep_disk()
+    return result
+
+
+async def run_cleanup_loop(
+    pool: asyncpg.Pool,
+    file_store: FileStore | None = None,
+) -> None:
     """后台循环：启动时跑一次，之后按间隔定期检查。"""
+    last_disk_sweep = 0.0
     try:
         while True:
             try:
@@ -250,6 +280,12 @@ async def run_cleanup_loop(pool: asyncpg.Pool) -> None:
                 await cleanup_memories(pool, mem_max)
                 for table in ("llm_usage", "trigger_events", "runtime_errors", "tool_usage"):
                     await pool.execute(f"DELETE FROM {table} WHERE created_at < now() - interval '90 days'")
+                if file_store is not None:
+                    now = time.monotonic()
+                    should_sweep = (now - last_disk_sweep) >= _DISK_SWEEP_INTERVAL_SECONDS
+                    await run_file_cleanup(file_store, include_disk_sweep=should_sweep)
+                    if should_sweep:
+                        last_disk_sweep = now
             except Exception:
                 logger.exception("cleanup error")
             await asyncio.sleep(interval)

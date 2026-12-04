@@ -157,13 +157,15 @@ def _history_body(row: dict[str, Any]) -> str:
             parts.append("@全体成员")
         elif kind == "image":
             # The vision pipeline processes image segments with a URL, in order.
-            info = next(images, None) if all_images_described or data.get("url") else None
+            info = next(images, None) if all_images_described or data.get("url") or data.get("file_id") else None
             if info:
                 parts.append(_image_label(info))
             elif extra.get("images_recognizing") or row.get("enrichment_status") in {"pending", "streaming"}:
                 parts.append("[图片识别中]")
             elif row.get("enrichment_status") == "failed":
                 parts.append("[图片解析失败]")
+            elif data.get("file_id") is not None:
+                parts.append(_label(f"图片#f{data['file_id']}", data.get("description") or data.get("summary")))
             else:
                 parts.append(_label("图片", data.get("description") or data.get("summary")))
         elif kind in {"rich_card", "message_bundle"}:
@@ -181,7 +183,8 @@ def _history_body(row: dict[str, Any]) -> str:
             parts.append(_label("链接", data.get("title"), data.get("url")))
         elif kind == "file":
             size = data.get("size")
-            parts.append(_label("文件", data.get("name"), f"{size} B" if size is not None else None))
+            file_tag = f"文件#f{data['file_id']}" if data.get("file_id") is not None else "文件"
+            parts.append(_label(file_tag, data.get("name"), f"{size} B" if size is not None else None))
         elif kind == "emoji":
             parts.append(_label("表情", data.get("name")))
         elif kind == "audio":
@@ -276,6 +279,13 @@ def _image_label(img: dict[str, Any], *, brief: int | None = None) -> str:
     if brief is not None:
         desc = " ".join(desc.split())
         return _label("图片", desc[:brief] + "…" if len(desc) > brief else desc)
+    file_id = img.get("file_id")
+    sticker_id = img.get("sticker_id")
+    if sticker_id is not None:
+        prefix = f"表情包#s{sticker_id}/f{file_id}" if file_id is not None else f"表情包#s{sticker_id}"
+        return _label(prefix, desc)
+    if file_id is not None:
+        return _label(f"图片#f{file_id}", desc)
     return _label(f"图片({img['hash']})" if img.get("hash") else "图片", desc)
 
 

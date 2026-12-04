@@ -2,9 +2,12 @@ import re
 import unittest
 
 from sophos.db import (
+    _CREATE_ATTACHMENTS_TABLE,
     _CREATE_CONVERSATIONS_TABLE,
     _CREATE_CUSTOM_TOOLS_TABLE,
+    _CREATE_FILES_TABLE,
     _CREATE_IDENTITY_AUTH_AUDIT_TABLE,
+    _CREATE_IMAGE_GENERATIONS_TABLE,
     _CREATE_INDEXES,
     _CREATE_LLM_PROVIDERS_TABLE,
     _CREATE_MESSAGES_TABLE,
@@ -48,13 +51,53 @@ class DatabaseSchemaTests(unittest.TestCase):
         )
 
     def test_schema_has_platform_neutral_identity_and_conversation_keys(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 7)
+        self.assertEqual(SCHEMA_VERSION, 8)
         self.assertIn("platform, identity_namespace, external_user_id", _CREATE_USER_IDENTITIES_TABLE)
         self.assertIn("parent_conversation_id", _CREATE_CONVERSATIONS_TABLE)
         self.assertIn("'direct', 'group', 'channel', 'thread'", _CREATE_CONVERSATIONS_TABLE)
         self.assertIn("verification_method", _CREATE_IDENTITY_AUTH_AUDIT_TABLE)
         self.assertIn("conversation_kinds", _CREATE_CUSTOM_TOOLS_TABLE)
         self.assertNotIn("scope           TEXT", _CREATE_CUSTOM_TOOLS_TABLE)
+
+    def test_files_attachments_and_image_generations_schema(self) -> None:
+        file_cols = _declared_columns(_CREATE_FILES_TABLE)
+        self.assertTrue(
+            {
+                "sha256",
+                "md5",
+                "size_bytes",
+                "kind",
+                "mime_type",
+                "width",
+                "height",
+                "frame_count",
+                "has_alpha",
+                "phash",
+                "stored",
+            }.issubset(file_cols)
+        )
+        att_cols = _declared_columns(_CREATE_ATTACHMENTS_TABLE)
+        self.assertTrue({"message_id", "segment_index", "filename", "file_id", "source_url"}.issubset(att_cols))
+        self.assertNotIn("storage_ref", att_cols)
+        gen_cols = _declared_columns(_CREATE_IMAGE_GENERATIONS_TABLE)
+        self.assertTrue(
+            {
+                "task_id",
+                "conversation_id",
+                "message_id",
+                "file_id",
+                "status",
+                "prompt",
+                "params",
+                "reference_file_ids",
+                "mask_file_id",
+            }.issubset(gen_cols)
+        )
+        indexes = "\n".join(_CREATE_INDEXES)
+        self.assertIn("idx_files_md5", indexes)
+        self.assertIn("idx_files_stored_lru", indexes)
+        self.assertIn("idx_attachments_file", indexes)
+        self.assertIn("idx_image_generations_conversation_time", indexes)
 
     def test_message_query_and_cleanup_indexes_are_declared(self) -> None:
         indexes = "\n".join(_CREATE_INDEXES)

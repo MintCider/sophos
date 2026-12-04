@@ -116,6 +116,15 @@ class Settings(BaseSettings):
     # imagehash average_hash 的 hash_size 参数
     vision_hash_size: int = 15
 
+    # ── 本地文件存储 ──────────────────────────────────────
+    # 容器内通过 DATA_DIR=/app/data 指向挂载卷，本地开发默认 ./data/sophos
+    data_dir: str = "./data/sophos"
+    # 单文件下载体积上限（字节）
+    file_max_image_bytes: int = 20 * 1024 * 1024
+    file_max_bytes: int = 100 * 1024 * 1024
+    # 根分区剩余空间低于该值时拒绝新写入，保护同分区数据库
+    storage_min_free_bytes: int = 3 * 1024 * 1024 * 1024
+
     # ── 日志 ──────────────────────────────────────────────
     # 日志文件最大字节数（超过后轮转），默认 20MB
     log_max_bytes: int = 20 * 1024 * 1024

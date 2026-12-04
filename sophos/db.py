@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -181,16 +181,61 @@ CREATE TABLE messages (
 );
 """
 
+_CREATE_FILES_TABLE = """\
+CREATE TABLE files (
+    id              BIGSERIAL       PRIMARY KEY,
+    sha256          BYTEA           NOT NULL UNIQUE CHECK (length(sha256) = 32),
+    md5             BYTEA           NOT NULL CHECK (length(md5) = 16),
+    size_bytes      BIGINT          NOT NULL CHECK (size_bytes >= 0),
+    kind            TEXT            NOT NULL CHECK (kind IN ('image', 'file')),
+    mime_type       TEXT            NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    frame_count     INTEGER,
+    has_alpha       BOOLEAN,
+    phash           TEXT,
+    stored          BOOLEAN         NOT NULL DEFAULT false,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    last_used_at    TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
 _CREATE_ATTACHMENTS_TABLE = """\
 CREATE TABLE attachments (
     id              BIGSERIAL       PRIMARY KEY,
     message_id      BIGINT          NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    segment_index   INTEGER,
     kind            VARCHAR(32)     NOT NULL,
     mime_type       TEXT,
+    filename        TEXT,
     source_url      TEXT,
-    storage_ref     TEXT,
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
     metadata        JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_IMAGE_GENERATIONS_TABLE = """\
+CREATE TABLE image_generations (
+    id                  BIGSERIAL       PRIMARY KEY,
+    task_id             TEXT            NOT NULL UNIQUE,
+    conversation_id     BIGINT          REFERENCES conversations(id) ON DELETE SET NULL,
+    message_id          BIGINT          REFERENCES messages(id) ON DELETE SET NULL,
+    callback_message_id BIGINT          REFERENCES messages(id) ON DELETE SET NULL,
+    file_id             BIGINT          REFERENCES files(id) ON DELETE SET NULL,
+    status              TEXT            NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'completed', 'failed')),
+    provider_alias      TEXT            NOT NULL DEFAULT '',
+    model_name          TEXT            NOT NULL DEFAULT '',
+    api_type            TEXT            NOT NULL DEFAULT 'openai',
+    prompt              TEXT            NOT NULL,
+    callback_text       TEXT,
+    params              JSONB           NOT NULL DEFAULT '{}'::jsonb,
+    reference_file_ids  BIGINT[]        NOT NULL DEFAULT '{}',
+    mask_file_id        BIGINT          REFERENCES files(id) ON DELETE SET NULL,
+    error               TEXT,
+    created_at          TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    completed_at        TIMESTAMPTZ
 );
 """
 
@@ -558,6 +603,37 @@ _CREATE_INDEXES = [
     ON attachments (message_id);
     """,
     """\
+    CREATE INDEX idx_attachments_file
+    ON attachments (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_files_md5
+    ON files (md5);
+    """,
+    """\
+    CREATE INDEX idx_files_gc
+    ON files (last_used_at, id);
+    """,
+    """\
+    CREATE INDEX idx_files_stored_lru
+    ON files (last_used_at, id)
+    WHERE stored;
+    """,
+    """\
+    CREATE INDEX idx_image_generations_time
+    ON image_generations (created_at DESC, id DESC);
+    """,
+    """\
+    CREATE INDEX idx_image_generations_conversation_time
+    ON image_generations (conversation_id, created_at DESC, id DESC);
+    """,
+    """\
+    CREATE INDEX idx_image_generations_file
+    ON image_generations (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -615,7 +691,9 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_ADAPTER_BINDINGS_TABLE,
                 _CREATE_CONVERSATIONS_TABLE,
                 _CREATE_MESSAGES_TABLE,
+                _CREATE_FILES_TABLE,
                 _CREATE_ATTACHMENTS_TABLE,
+                _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,
                 _CREATE_SEARCH_PROVIDERS_TABLE,

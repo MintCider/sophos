@@ -55,6 +55,7 @@ _DEFAULTS: dict[str, Any] = {
     # 数据清理
     "cleanup_messages_max_bytes": 2 * 1024 * 1024 * 1024,  # 2GB
     "cleanup_memories_max_bytes": 2 * 1024 * 1024 * 1024,  # 2GB
+    "cleanup_files_cache_max_bytes": 500 * 1024 * 1024,  # 500MiB
     "cleanup_interval_seconds": 3600,  # 1 小时
 }
 

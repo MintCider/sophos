@@ -31,12 +31,20 @@ class SendMessageTool(Tool):
     category = "output"
     group = "messaging"
     name = "send_message"
-    description = "向当前或指定内部会话发送消息；消息、用户和会话参数均使用 Sophos 内部 ID"
+    description = (
+        "向当前或指定内部会话发送消息（支持附带已知 file_id 图片/文件）；"
+        "消息、用户、文件和会话参数均使用 Sophos 内部 ID"
+    )
     required_capabilities = frozenset({Capability.MESSAGE_SEND.value})
     parameters = {
         "type": "object",
         "properties": {
-            "text": {"type": "string", "description": "文本内容"},
+            "text": {"type": "string", "description": "文本内容（仅发送图片/文件附件时传空字符串 \"\"）"},
+            "attachment_file_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "随消息发送的本地文件 ID 列表（来自上下文中的 #f123 等）",
+            },
             "conversation_id": {"type": "integer", "description": "目标内部会话 ID；默认当前会话"},
             "reply_to_message_id": {"type": "integer", "description": "要回复的内部消息 ID"},
             "mention_user_ids": {
@@ -56,7 +64,11 @@ class SendMessageTool(Tool):
         background = str(params.get("background") or "").strip()
         if conversation_id != current_conversation_id and not background:
             return {"error": "跨会话发送必须提供 background，说明来源、原因和关键信息"}
-        text = re.sub(r"^\[回复[^\]]*\]\s*", "", str(params["text"]))
+        raw_text = params.get("text")
+        text = re.sub(r"^\[回复[^\]]*\]\s*", "", str(raw_text)) if raw_text else ""
+        attachment_ids = tuple(int(fid) for fid in (params.get("attachment_file_ids") or ()))
+        if not text and not attachment_ids:
+            return {"error": "text 和 attachment_file_ids 不能同时为空"}
         metadata: dict[str, Any] = {}
         if background:
             metadata["cross_context"] = {
@@ -69,15 +81,19 @@ class SendMessageTool(Tool):
                 text=text,
                 reply_to_message_id=params.get("reply_to_message_id"),
                 mention_user_ids=tuple(params.get("mention_user_ids") or ()),
+                attachment_ids=attachment_ids,
                 metadata=metadata,
             )
         )
-        return {
+        result: dict[str, Any] = {
             "status": "ok",
             "message_id": sent.message_id,
             "conversation_id": sent.conversation_id,
             "message_text": text,
         }
+        if attachment_ids:
+            result["attachment_file_ids"] = list(attachment_ids)
+        return result
 
 
 class RecallMessageTool(Tool):

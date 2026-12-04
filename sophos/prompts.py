@@ -109,7 +109,7 @@ _DEFAULT_COLLECTOR = """\
 - web_search：搜索互联网并返回相关结果。
 - web_fetch：读取指定网页的正文。
 - view_image：读取网络图片并返回图片描述。
-- check_image_queue：查询异步图像生成任务状态。
+- check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
 
 _DEFAULT_TRIGGER_PERSONA = """\

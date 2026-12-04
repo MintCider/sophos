@@ -194,7 +194,7 @@ class MessageStore:
             message_id, plain_text, json.dumps({"rich_previews": rich_previews} if rich_previews else {}),
         )
 
-    async def update_image_metadata(self, message_id: int, image_infos: list[dict[str, str]]) -> None:
+    async def update_image_metadata(self, message_id: int, image_infos: list[dict[str, Any]]) -> None:
         await self._pool.execute(
             """
             UPDATE messages
@@ -203,6 +203,31 @@ class MessageStore:
             """,
             message_id,
             json.dumps(image_infos, ensure_ascii=False),
+        )
+
+    async def save_attachments(self, message_id: int, attachments: list[dict[str, Any]]) -> None:
+        if not attachments:
+            return
+        rows = [
+            (
+                message_id,
+                item.get("segment_index"),
+                str(item.get("kind") or "image"),
+                item.get("mime_type"),
+                item.get("filename"),
+                item.get("source_url"),
+                item.get("file_id"),
+                json.dumps(item.get("metadata") or {}, ensure_ascii=False),
+            )
+            for item in attachments
+        ]
+        await self._pool.executemany(
+            """
+            INSERT INTO attachments
+                (message_id, segment_index, kind, mime_type, filename, source_url, file_id, metadata)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+            """,
+            rows,
         )
 
     async def set_enrichment_streaming(self, message_id: int) -> None:

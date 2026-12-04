@@ -18,6 +18,7 @@ from sophos.api import create_app
 from sophos.cleanup import run_cleanup_loop
 from sophos.config import settings
 from sophos.db import close_db, init_db
+from sophos.file_store import FileStore
 from sophos.llm.provider_manager import ProviderManager
 from sophos.memory.store import MemoryStore
 from sophos.message_store import MessageStore
@@ -27,6 +28,7 @@ from sophos.onebot_api import OneBotAPI
 from sophos.pipeline import INGEST_STAGES, RESPONSE_STAGES, Pipeline, PipelineContext, _get_registry
 from sophos.platform import PlatformAdapter
 from sophos.platform_store import PlatformStore
+from sophos.tools.image_gen import fail_interrupted_image_generations
 
 logger = logging.getLogger("sophos")
 
@@ -42,12 +44,15 @@ async def handle_event(
     provider_mgr: ProviderManager,
     session: aiohttp.ClientSession,
     memory_store: MemoryStore | None = None,
+    file_store: FileStore | None = None,
 ) -> None:
     """Normalize and process one platform event through the core pipeline."""
     message = await adapter.normalize_event(event)
     if message is None:
         return
-    ctx = PipelineContext.from_event(message, adapter, message_service, store, provider_mgr, session)
+    ctx = PipelineContext.from_event(
+        message, adapter, message_service, store, provider_mgr, session, file_store=file_store
+    )
     if memory_store is not None:
         ctx.state["memory_store"] = memory_store
     with observability.scope(conversation_id=ctx.conversation_id):
@@ -62,6 +67,7 @@ async def ws_loop(
     message_service: MessageService,
     provider_mgr: ProviderManager,
     memory_store: MemoryStore | None = None,
+    file_store: FileStore | None = None,
 ) -> None:
     """连接 OneBot 11 WebSocket（NapCat、SnowLuma 等）并持续监听消息。"""
     ws_url = settings.onebot_ws_url
@@ -78,6 +84,7 @@ async def ws_loop(
                 self_external_id=str(login["user_id"]),
                 implementation=str(version.get("app_name") or "unknown"),
                 display_name=settings.bot_nickname or str(login.get("nickname") or ""),
+                file_store=file_store,
             )
         except Exception:
             logger.exception("OneBot adapter setup failed; reconnecting")
@@ -106,6 +113,7 @@ async def ws_loop(
             provider_mgr,
             session,
             memory_store=memory_store,
+            file_store=file_store,
         )
 
     async with aiohttp.ClientSession() as session:
@@ -155,13 +163,17 @@ async def start() -> None:
     # 初始化数据库（建表 + 连接池）
     pool = await init_db()
     await observability.init(pool)
+    file_store = FileStore(pool, data_dir=settings.data_dir)
     store = MessageStore(pool)
     platform_store = PlatformStore(pool)
     router = AdapterRouter()
-    message_service = MessageService(store, platform_store, router)
+    message_service = MessageService(store, platform_store, router, file_store=file_store)
     interrupted = await store.fail_interrupted_enrichments()
     if interrupted:
         logger.warning("Marked %d interrupted enrichment message(s) as failed", interrupted)
+    interrupted_imgs = await fail_interrupted_image_generations(pool)
+    if interrupted_imgs:
+        logger.warning("Marked %d interrupted image generation task(s) as failed", interrupted_imgs)
 
     # 初始化运行时配置
     await runtime_config.init(pool)
@@ -183,6 +195,7 @@ async def start() -> None:
         memory_store=memory_store,
         tool_registry=_get_registry(),
         adapter_router=router,
+        file_store=file_store,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -191,7 +204,7 @@ async def start() -> None:
     logger.info("API server listening on %s:%d", settings.api_host, settings.api_port)
 
     # 启动后台数据清理任务
-    cleanup_task = asyncio.create_task(run_cleanup_loop(pool))
+    cleanup_task = asyncio.create_task(run_cleanup_loop(pool, file_store=file_store))
 
     try:
         await ws_loop(
@@ -201,6 +214,7 @@ async def start() -> None:
             message_service,
             provider_mgr,
             memory_store=memory_store,
+            file_store=file_store,
         )
     finally:
         cleanup_task.cancel()

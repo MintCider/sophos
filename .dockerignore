@@ -21,3 +21,8 @@ system_prompt.md
 compose.server.yml
 compose.ttrpg.yml
 tests
+plan
+docs
+scripts
+AGENTS.md
+CODE_REVIEW.md

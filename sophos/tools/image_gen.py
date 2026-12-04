@@ -8,14 +8,13 @@ import asyncio
 import base64
 import json
 import logging
-from collections import deque
-from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
 import aiohttp
 
 from sophos import observability
+from sophos.file_store import FileStore, StoredFile
 from sophos.llm.provider_manager import resolve_base_url
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
@@ -43,9 +42,6 @@ _SIZE_OPTIONS = [
 ]
 _FORMAT_OPTIONS = ["png", "jpeg", "webp"]
 _QUALITY_OPTIONS = ["auto", "low", "medium", "high"]
-
-_IMAGE_QUEUE_PENDING: dict[str, dict[str, Any]] = {}
-_IMAGE_QUEUE_COMPLETED: deque[dict[str, Any]] = deque(maxlen=3)
 
 _DEFAULT_PARAMETERS: dict[str, Any] = {
     "type": "object",
@@ -75,10 +71,6 @@ _DEFAULT_PARAMETERS: dict[str, Any] = {
     },
     "required": ["prompt"],
 }
-
-
-def _now_iso() -> str:
-    return datetime.now(tz=UTC).isoformat()
 
 
 def _normalize_config(raw: Any) -> dict[str, Any]:
@@ -268,74 +260,115 @@ async def set_image_timeout(pool: Any, seconds: int) -> str:
     return f"图像生成 timeout 已更新: {timeout}s"
 
 
-def _session_from_context(context: dict[str, Any]) -> dict[str, Any]:
-    return {"conversation_id": context.get("conversation_id")}
+async def fail_interrupted_image_generations(pool: Any) -> int:
+    """将进程重启前遗留的 pending 绘图任务标记为失败。"""
+    result = await pool.execute(
+        """
+        UPDATE image_generations
+        SET status = 'failed',
+            error = COALESCE(error, 'interrupted by restart'),
+            completed_at = now()
+        WHERE status = 'pending'
+        """
+    )
+    if isinstance(result, str) and result.startswith("UPDATE "):
+        try:
+            return int(result.split()[1])
+        except ValueError:
+            return 0
+    return 0
 
 
-def _clone_queue_record(record: dict[str, Any]) -> dict[str, Any]:
+def _serialize_generation_row(row: Any) -> dict[str, Any]:
+    params = row["params"]
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except json.JSONDecodeError:
+            params = {}
     return {
-        **record,
-        "session": dict(record.get("session") or {}),
+        "task_id": row["task_id"],
+        "status": row["status"],
+        "conversation_id": row["conversation_id"],
+        "file_id": row["file_id"],
+        "image_message_id": row["message_id"],
+        "callback_message_id": row["callback_message_id"],
+        "provider_alias": row["provider_alias"],
+        "model_name": row["model_name"],
+        "api_type": row["api_type"],
+        "prompt": row["prompt"],
+        "callback_text": row["callback_text"],
+        "params": params or {},
+        "error": row["error"],
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
     }
 
 
-def _image_queue_snapshot() -> dict[str, Any]:
-    pending = [_clone_queue_record(record) for record in _IMAGE_QUEUE_PENDING.values()]
-    completed = [_clone_queue_record(record) for record in _IMAGE_QUEUE_COMPLETED]
-    return {
-        "pending": pending,
-        "completed": completed,
-        "pending_count": len(pending),
-        "completed_count": len(completed),
-    }
-
-
-def _register_queue_task(
+async def _register_generation_task(
+    pool: Any,
     *,
-    session: dict[str, Any],
+    conversation_id: int | None,
+    provider_alias: str,
+    model_name: str,
+    api_type: str,
     prompt: str,
     callback_text: str | None,
+    params: dict[str, Any],
 ) -> str:
     task_id = f"img_{uuid4().hex[:12]}"
-    _IMAGE_QUEUE_PENDING[task_id] = {
-        "task_id": task_id,
-        "status": "pending",
-        "created_at": _now_iso(),
-        "completed_at": None,
-        "session": dict(session),
-        "prompt": prompt,
-        "callback_text": callback_text,
-        "ok": None,
-        "image_message_id": None,
-        "callback_message_id": None,
-        "error": None,
-    }
+    await pool.execute(
+        """
+        INSERT INTO image_generations (
+            task_id, conversation_id, status, provider_alias, model_name, api_type,
+            prompt, callback_text, params
+        )
+        VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8::jsonb)
+        """,
+        task_id,
+        conversation_id,
+        provider_alias,
+        model_name,
+        api_type,
+        prompt,
+        callback_text,
+        json.dumps(params, ensure_ascii=False),
+    )
     return task_id
 
 
-def _complete_queue_task(
+async def _complete_generation_task(
+    pool: Any,
     task_id: str,
     *,
     ok: bool,
+    file_id: int | None = None,
     image_message_id: int | None = None,
     callback_message_id: int | None = None,
     error: str | None = None,
 ) -> None:
-    record = _IMAGE_QUEUE_PENDING.pop(task_id, None)
-    if record is None:
-        logger.warning("generate_image: queue task %s is missing from pending", task_id)
-        return
-    record.update(
-        {
-            "status": "completed",
-            "completed_at": _now_iso(),
-            "ok": ok,
-            "image_message_id": image_message_id,
-            "callback_message_id": callback_message_id,
-            "error": error,
-        }
-    )
-    _IMAGE_QUEUE_COMPLETED.appendleft(record)
+    status = "completed" if ok else "failed"
+    try:
+        await pool.execute(
+            """
+            UPDATE image_generations
+            SET status = $2,
+                file_id = COALESCE($3, file_id),
+                message_id = COALESCE($4, message_id),
+                callback_message_id = COALESCE($5, callback_message_id),
+                error = $6,
+                completed_at = now()
+            WHERE task_id = $1
+            """,
+            task_id,
+            status,
+            file_id,
+            image_message_id,
+            callback_message_id,
+            error,
+        )
+    except Exception:
+        logger.exception("generate_image: failed to update generation record %s", task_id)
 
 
 async def _send_callback_text(
@@ -435,11 +468,17 @@ class ImageGenerationTool(Tool):
             return {"error": f"供应商 '{provider_alias}' 未配置 {api_type} Base URL"}
 
         api_key = prov_row["api_key"]
-        session = _session_from_context(context)
-        task_id = _register_queue_task(
-            session=session,
+        raw_conversation_id = context.get("conversation_id")
+        conversation_id = int(raw_conversation_id) if isinstance(raw_conversation_id, int) else None
+        task_id = await _register_generation_task(
+            pool,
+            conversation_id=conversation_id,
+            provider_alias=provider_alias,
+            model_name=model_name,
+            api_type=api_type,
             prompt=prompt,
             callback_text=callback_text,
+            params={"size": size, "format": fmt, "quality": quality},
         )
 
         logger.info(
@@ -579,7 +618,7 @@ class ImageGenerationTool(Tool):
 
 
 class CheckImageQueueTool(Tool):
-    """查看当前进程内的图像生成队列。"""
+    """查询绘图队列状态并倒查历史生成记录与 prompt。"""
 
     @property
     def category(self) -> str:
@@ -595,17 +634,82 @@ class CheckImageQueueTool(Tool):
 
     @property
     def description(self) -> str:
-        return "检查当前绘图队列，返回所有 pending 任务和最近三个 completed 任务"
+        return "查看当前进行中的绘图任务，并可按关键词倒查历史绘图记录、使用的 prompt 及对应的 file_id"
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "按 prompt 关键词搜索历史绘图记录（可选）",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "返回的历史完成/失败记录条数，默认 5",
+                },
+                "all_conversations": {
+                    "type": "boolean",
+                    "description": "是否跨会话查询所有绘图记录；默认 false 仅查当前会话",
+                },
+            },
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
-        return _image_queue_snapshot()
+        pool = context["pool"]
+        conversation_id = context.get("conversation_id")
+        all_conversations = bool(params.get("all_conversations", False))
+        limit = max(1, min(int(params.get("limit") or 5), 20))
+        query = str(params.get("query") or "").strip()
+
+        pending_conditions = ["status = 'pending'"]
+        pending_args: list[Any] = []
+        if not all_conversations and isinstance(conversation_id, int):
+            pending_args.append(conversation_id)
+            pending_conditions.append(f"conversation_id = ${len(pending_args)}")
+
+        pending_rows = await pool.fetch(
+            f"""
+            SELECT *
+            FROM image_generations
+            WHERE {' AND '.join(pending_conditions)}
+            ORDER BY created_at DESC, id DESC
+            """,
+            *pending_args,
+        )
+
+        history_conditions = ["status <> 'pending'"]
+        history_args: list[Any] = []
+        if not all_conversations and isinstance(conversation_id, int):
+            history_args.append(conversation_id)
+            history_conditions.append(f"conversation_id = ${len(history_args)}")
+        if query:
+            history_args.append(f"%{query}%")
+            history_conditions.append(f"prompt ILIKE ${len(history_args)}")
+        history_args.append(limit)
+
+        history_rows = await pool.fetch(
+            f"""
+            SELECT *
+            FROM image_generations
+            WHERE {' AND '.join(history_conditions)}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ${len(history_args)}
+            """,
+            *history_args,
+        )
+
+        pending = [_serialize_generation_row(row) for row in pending_rows]
+        history = [_serialize_generation_row(row) for row in history_rows]
+        return {
+            "pending": pending,
+            "completed": history,
+            "pending_count": len(pending),
+            "completed_count": len(history),
+        }
 
 
 async def _generate_and_send(
@@ -624,8 +728,9 @@ async def _generate_and_send(
     context: dict[str, Any],
     provider_alias: str = "",
 ) -> None:
-    """后台 task：调 API → 发图 → VLM 描述 → 存入 extra。"""
+    """后台 task：调 API → FileStore 落盘 → 按 file_id 发图 → VLM 描述 → 更新记录。"""
     tool = ImageGenerationTool()
+    pool = context["pool"]
 
     try:
         if api_type == "gemini":
@@ -658,12 +763,17 @@ async def _generate_and_send(
             model_name,
             api_type,
         )
-        _complete_queue_task(task_id, ok=False, error=f"image API call failed: {e}")
+        await _complete_generation_task(pool, task_id, ok=False, error=f"image API call failed: {e}")
         return
 
     if not image_url and not image_b64:
         logger.warning("generate_image: API returned no image data (model=%s)", model_name)
-        _complete_queue_task(task_id, ok=False, error=f"image API returned no image data: {model_name}")
+        await _complete_generation_task(
+            pool,
+            task_id,
+            ok=False,
+            error=f"image API returned no image data: {model_name}",
+        )
         return
 
     logger.debug(
@@ -674,31 +784,74 @@ async def _generate_and_send(
 
     message_service: MessageService = context["message_service"]
     store = context["store"]
-    pool = context["pool"]
+    file_store: FileStore | None = context.get("file_store")
     conversation_id = context.get("conversation_id")
     if not isinstance(conversation_id, int):
         logger.warning("generate_image: current conversation id is missing")
-        _complete_queue_task(task_id, ok=False, error="current conversation id is missing")
+        await _complete_generation_task(pool, task_id, ok=False, error="current conversation id is missing")
         return
 
-    if image_b64:
-        image_segment = {"type": "image", "data": {"base64": image_b64}}
-    else:
-        image_segment = {"type": "image", "data": {"url": image_url}}
+    image_data: bytes | None = None
+    stored_file: StoredFile | None = None
+    try:
+        if image_b64:
+            image_data = base64.b64decode(image_b64)
+        elif image_url:
+            if file_store is not None:
+                image_data = await file_store.fetch_bytes(
+                    image_url,
+                    max_bytes=file_store._max_bytes_for("image"),
+                )
+            else:
+                async with aiohttp.ClientSession() as session:
+                    from sophos.vision import fetch_image
+
+                    fetch_result = await fetch_image(image_url, session)
+                    if fetch_result:
+                        image_data, _ = fetch_result
+        if image_data is not None and file_store is not None:
+            stored_file = await file_store.put_bytes(image_data, kind="image")
+    except Exception as e:
+        logger.exception("generate_image: failed to persist generated image")
+        await _complete_generation_task(pool, task_id, ok=False, error=f"failed to store image: {e}")
+        return
 
     try:
-        sent = await message_service.send_message(
-            SendMessageRequest(conversation_id=conversation_id, inline_media=(image_segment,))
-        )
+        if stored_file is not None:
+            initial_image_meta: dict[str, Any] = {"file_id": stored_file.id, "status": "completed"}
+            if stored_file.phash:
+                initial_image_meta["hash"] = stored_file.phash
+            sent = await message_service.send_message(
+                SendMessageRequest(
+                    conversation_id=conversation_id,
+                    attachment_ids=(stored_file.id,),
+                    metadata={"images": [initial_image_meta]},
+                )
+            )
+        else:
+            if image_b64:
+                image_segment = {"type": "image", "data": {"base64": image_b64}}
+            else:
+                image_segment = {"type": "image", "data": {"url": image_url}}
+            sent = await message_service.send_message(
+                SendMessageRequest(conversation_id=conversation_id, inline_media=(image_segment,))
+            )
     except Exception as e:
         logger.exception("generate_image: failed to send image")
-        _complete_queue_task(task_id, ok=False, error=f"failed to send image: {e}")
+        await _complete_generation_task(
+            pool,
+            task_id,
+            ok=False,
+            file_id=stored_file.id if stored_file else None,
+            error=f"failed to send image: {e}",
+        )
         return
 
     message_id = sent.message_id
     logger.info(
-        "generate_image: image sent (message_id=%s, conversation_id=%s)",
+        "generate_image: image sent (message_id=%s, file_id=%s, conversation_id=%s)",
         message_id,
+        stored_file.id if stored_file else None,
         conversation_id,
     )
 
@@ -715,34 +868,17 @@ async def _generate_and_send(
             callback_error = f"failed to send callback text: {e}"
             logger.exception("generate_image: failed to send callback text")
 
-    _complete_queue_task(
+    await _complete_generation_task(
+        pool,
         task_id,
         ok=callback_error is None,
+        file_id=stored_file.id if stored_file else None,
         image_message_id=message_id,
         callback_message_id=callback_message_id,
         error=callback_error,
     )
 
-    # VLM 描述
-    image_data: bytes | None = None
-    if image_b64:
-        try:
-            image_data = base64.b64decode(image_b64)
-        except Exception:
-            logger.exception("generate_image: failed to decode base64 image for VLM")
-    elif image_url:
-        vision_provider = context.get("vision_provider")
-        if vision_provider is not None:
-            try:
-                async with aiohttp.ClientSession() as session:
-                    from sophos.vision import fetch_image
-
-                    fetch_result = await fetch_image(image_url, session)
-                    if fetch_result:
-                        image_data, _ = fetch_result
-            except Exception:
-                logger.exception("generate_image: failed to download image for VLM")
-
+    # VLM 描述（直接复用内存字节，零二次下载）
     if image_data is not None:
         vision_provider = context.get("vision_provider")
         if vision_provider is not None:
@@ -754,22 +890,29 @@ async def _generate_and_send(
                     update_cache_after_explore,
                 )
 
-                hash_str = await compute_hash(image_data)
+                hash_str = stored_file.phash if stored_file and stored_file.phash else await compute_hash(image_data)
+                mime_type = stored_file.mime_type if stored_file else "image/png"
                 if hash_str:
                     entry = await get_or_create_cache_entry(pool, hash_str)
                     description = await describe_image(
                         vision_provider,
                         image_data,
+                        mime_type,
                         context_messages=None,
                         prev_description=entry.get("description", ""),
                     )
                     await update_cache_after_explore(pool, hash_str, description)
-                    await store.update_image_metadata(
-                        message_id,
-                        [{"hash": hash_str, "description": description}],
-                    )
+                    meta_item: dict[str, Any] = {
+                        "hash": hash_str,
+                        "description": description,
+                        "status": "completed",
+                    }
+                    if stored_file is not None:
+                        meta_item["file_id"] = stored_file.id
+                    await store.update_image_metadata(message_id, [meta_item])
                     logger.info(
-                        "generate_image: VLM described image (hash=%s, desc[:80]=%r)",
+                        "generate_image: VLM described image (file_id=%s, hash=%s, desc[:80]=%r)",
+                        stored_file.id if stored_file else None,
                         hash_str,
                         description[:80],
                     )

@@ -43,6 +43,7 @@ from sophos.commands import (
 from sophos.config import settings
 from sophos.db import get_pool
 from sophos.enrichment import get_enrichment_registry
+from sophos.file_store import FileStore
 from sophos.identity_prompt import build_prompt_values, format_turn_runtime_block
 from sophos.llm.context import (
     build_messages_from_rows,
@@ -89,6 +90,7 @@ class PipelineContext:
     store: MessageStore
     provider_mgr: ProviderManager
     session: aiohttp.ClientSession
+    file_store: FileStore | None = None
 
     # ── 可变状态（stage 间共享）──
     state: dict[str, Any] = field(default_factory=dict)
@@ -102,6 +104,7 @@ class PipelineContext:
         store: MessageStore,
         provider_mgr: ProviderManager,
         session: aiohttp.ClientSession,
+        file_store: FileStore | None = None,
     ) -> "PipelineContext":
         """从适配器规范化消息构建内部上下文。"""
         segments = message.segments
@@ -118,6 +121,7 @@ class PipelineContext:
             store=store,
             provider_mgr=provider_mgr,
             session=session,
+            file_store=file_store,
         )
 
 
@@ -234,6 +238,9 @@ async def _process_event_images(
             conversation_id=ctx.conversation_id,
             on_first_token=_mark_streaming,
             attempts=runtime_config.get("vision_attempts"),
+            file_store=getattr(ctx, "file_store", None),
+            message_id=message_id,
+            store=ctx.store,
         )
     )
     done, _ = await asyncio.wait({recognition}, timeout=runtime_config.get("vision_defer_seconds"))
@@ -548,6 +555,7 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         "user_id": ctx.user_id,
         "provider_mgr": ctx.provider_mgr,
         "pool": get_pool(),
+        "file_store": getattr(ctx, "file_store", None),
     }
     if memory_store:
         tool_context["memory_store"] = memory_store
