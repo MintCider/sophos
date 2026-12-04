@@ -310,8 +310,10 @@ class DockerClient:
                 "Cmd": ["sleep", "infinity"],
                 "Env": [
                     "HOME=/home/sandbox",
+                    "VIRTUAL_ENV=/opt/venv",
                     "PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin",
                     "MPLCONFIGDIR=/tmp/matplotlib",
+                    "MATPLOTLIBRC=/etc/matplotlibrc",
                     "LANG=C.UTF-8",
                 ],
                 "Labels": {
@@ -358,7 +360,7 @@ class DockerClient:
                 "Tty": False,
                 "WorkingDir": "/workspace",
                 "User": "1000:1000",
-                "Cmd": ["bash", "-lc", command],
+                "Cmd": ["bash", "-c", command],
             },
             timeout=15.0,
         )
