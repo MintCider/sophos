@@ -1085,6 +1085,18 @@ class ProviderManager:
             f" (api_type={api_type})" if api_type != "openai" else ""
         )
 
+    async def clear_executor(self) -> str:
+        """Clear independent executor slot binding so it falls back to default."""
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+        self._executor_provider = None
+        self._executor_alias = ""
+        self._executor_model = ""
+        self._executor_api_type = ""
+        await self._pool.execute("DELETE FROM llm_active WHERE key = 'executor'")
+        logger.info("Cleared independent executor slot; falling back to default")
+        return "已重置 executor 为跟随主模型"
+
     async def switch_vision(self, alias: str, model: str, *, api_type: str = "openai") -> str:
         """热切换 vision slot 到指定 provider + model。"""
         row, err = await self._fetch_and_validate(alias, api_type, "vision")

@@ -49,10 +49,11 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
-STAGE_SLOTS = {"vision": "vision", "trigger": "trigger"}
+STAGE_SLOTS = {"vision": "vision", "trigger": "trigger", "executor": "executor"}
 STAGE_PROMPTS = {
     "vision": ["vision.describe", "vision.refine"],
     "trigger": ["trigger.persona", "trigger.eval_format", "trigger.waiting_format"],
+    "executor": ["persona.executor"],
 }
 
 
@@ -186,6 +187,17 @@ async def put_slot(request: web.Request) -> web.Response:
     message = await switch(alias, model, api_type=api_type)
     if not message.startswith("已切换"):
         raise web.HTTPBadRequest(reason=message)
+    return web.json_response({"message": message, "slots": _slots_payload(provider_mgr)})
+
+
+@routes.delete("/api/workflows/slots/{slot}")
+async def delete_slot(request: web.Request) -> web.Response:
+    """Clear an optional slot binding (e.g. executor -> fallback to default)."""
+    provider_mgr: ProviderManager = request.app["provider_mgr"]
+    slot = request.match_info["slot"]
+    if slot != "executor":
+        raise web.HTTPBadRequest(reason=f"模型槽 {slot} 不支持清除回退")
+    message = await provider_mgr.clear_executor()
     return web.json_response({"message": message, "slots": _slots_payload(provider_mgr)})
 
 

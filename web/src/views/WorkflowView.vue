@@ -6,9 +6,9 @@ import { Handle, MarkerType, Position, VueFlow, type Edge, type Node } from '@vu
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import '@vue-flow/controls/dist/style.css'
-import { Eye, Image, MessageSquare, RotateCcw, Save, Sparkles, Zap } from 'lucide-vue-next'
+import { Eye, Image, MessageSquare, RotateCcw, Save, Sparkles, Terminal, Zap } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import api from '@/api'
 import SubjectAvatar from '@/components/SubjectAvatar.vue'
 
@@ -99,14 +99,16 @@ interface RunSummary {
   error: string | null
 }
 
-const STAGES = ['vision', 'trigger'] as const
+const STAGES = ['vision', 'trigger', 'executor'] as const
 type StageId = (typeof STAGES)[number]
-const STAGE_META: Record<StageId, { title: string; hint: string }> = {
+const STAGE_META: Record<StageId, { title: string; hint: string; async?: boolean }> = {
   vision: { title: '图片识别', hint: '每条消息' },
   trigger: { title: '触发判断', hint: '决定是否回复' },
+  executor: { title: '后台执行', hint: '异步', async: true },
 }
 
 const message = useMessage()
+const route = useRoute()
 
 const workflow = ref<Workflow | null>(null)
 const savedJson = ref('')
@@ -162,7 +164,17 @@ const DEFAULT_POSITIONS: Record<string, { x: number; y: number }> = {
 
 function positionOf(id: string, index: number): { x: number; y: number } {
   const layout = workflow.value?.layout ?? {}
-  return layout[id] ?? DEFAULT_POSITIONS[id] ?? { x: 300 + index * 380, y: 130 }
+  if (layout[id]) return layout[id]
+  if (id === 'stage:executor') {
+    const wf = workflow.value
+    const actorIdx = wf?.nodes.findIndex((n) => n.node_id === 'actor') ?? -1
+    if (actorIdx >= 0) {
+      const actorPos = positionOf('actor', actorIdx)
+      return { x: actorPos.x, y: actorPos.y + 185 }
+    }
+    return { x: 680, y: 315 }
+  }
+  return DEFAULT_POSITIONS[id] ?? { x: 300 + index * 380, y: 130 }
 }
 
 const flowNodes = computed<Node[]>(() => {
@@ -224,6 +236,32 @@ const flowEdges = computed<Edge[]>(() => {
       animated: lastEdge.value === edge.edge_id,
     })
   }
+  if (wf.nodes.some((n) => n.node_id === 'actor')) {
+    edges.push(
+      {
+        id: 'async-link-dispatch',
+        source: 'actor',
+        target: 'stage:executor',
+        sourceHandle: 'out:dispatch',
+        targetHandle: 'in',
+        label: 'dispatch',
+        markerEnd: MarkerType.ArrowClosed,
+        class: ['edge--async', { 'edge--async-active': executorEdge.value === 'dispatch' }],
+        animated: executorEdge.value === 'dispatch',
+      },
+      {
+        id: 'async-link-wakeup',
+        source: 'stage:executor',
+        target: 'actor',
+        sourceHandle: 'out',
+        targetHandle: 'in:wakeup',
+        label: 'wakeup',
+        markerEnd: MarkerType.ArrowClosed,
+        class: ['edge--async', { 'edge--async-active': executorEdge.value === 'wakeup' }],
+        animated: executorEdge.value === 'wakeup',
+      },
+    )
+  }
   return edges
 })
 
@@ -280,6 +318,25 @@ function slotChanged(slot: string): boolean {
   return current.alias !== draft.alias || current.model !== draft.model || (current.api_type || 'openai') !== draft.api_type
 }
 
+function onProviderChange(slot: string) {
+  const draft = slotDrafts[slot]
+  if (!draft) return
+  const types = apiTypeOptions(slot).map((o) => o.value)
+  if (types.length && !types.includes(draft.api_type)) {
+    draft.api_type = types[0]
+  }
+}
+
+function stageModelLabel(stage: StageId): string {
+  const model = catalog.value?.slots[stage]?.model
+  if (model) return model
+  if (stage === 'executor') {
+    const def = catalog.value?.slots.default?.model
+    return def ? `跟随默认 · ${def}` : '跟随主模型'
+  }
+  return '未配置模型'
+}
+
 async function applySlot(slot: string) {
   try {
     const { data } = await api.put(`/workflows/slots/${slot}`, slotDrafts[slot])
@@ -287,6 +344,18 @@ async function applySlot(slot: string) {
     message.success(data.message)
   } catch (error) {
     message.error(errorReason(error, '切换失败'))
+  }
+}
+
+async function clearSlot(slot: string) {
+  try {
+    const { data } = await api.delete(`/workflows/slots/${slot}`)
+    if (catalog.value) catalog.value.slots = data.slots
+    const binding = data.slots[slot]
+    slotDrafts[slot] = { ...binding, api_type: binding?.api_type || 'openai' }
+    message.success(data.message)
+  } catch (error) {
+    message.error(errorReason(error, '重置失败'))
   }
 }
 
@@ -344,17 +413,23 @@ function insertVariable(name: string) {
 const runs = ref<RunSummary[]>([])
 const activeNode = ref<string | null>(null)
 const lastEdge = ref<string | null>(null)
-const activeStages = reactive<Record<StageId, boolean>>({ vision: false, trigger: false })
-const stageResult = reactive<Record<StageId, string>>({ vision: '', trigger: '' })
+const executorEdge = ref<'dispatch' | 'wakeup' | null>(null)
+const activeStages = reactive<Record<StageId, boolean>>({ vision: false, trigger: false, executor: false })
+const stageResult = reactive<Record<StageId, string>>({ vision: '', trigger: '', executor: '' })
 const nodeActivity = reactive<Record<string, string>>({})
 let source$: EventSource | null = null
 const stageTimers: Partial<Record<StageId, ReturnType<typeof setTimeout>>> = {}
 
-function flashStage(stage: StageId, result: string) {
+function flashStage(stage: StageId, result: string, autoClearMs = 2500) {
   activeStages[stage] = true
   stageResult[stage] = result
   clearTimeout(stageTimers[stage])
-  stageTimers[stage] = setTimeout(() => (activeStages[stage] = false), 2500)
+  if (autoClearMs > 0) {
+    stageTimers[stage] = setTimeout(() => {
+      activeStages[stage] = false
+      if (stage === 'executor') executorEdge.value = null
+    }, autoClearMs)
+  }
 }
 
 function handleStream(event: MessageEvent) {
@@ -385,6 +460,18 @@ function handleStream(event: MessageEvent) {
     const stage = msg.stage as StageId
     if (stage === 'trigger') flashStage(stage, msg.result)
     if (stage === 'vision') flashStage(stage, msg.status === 'started' ? '识别中' : msg.status)
+    if (stage === 'executor') {
+      if (msg.status === 'dispatched' || msg.status === 'running') {
+        executorEdge.value = 'dispatch'
+        flashStage('executor', msg.activity || '执行中', 0)
+      } else if (msg.status === 'wakeup') {
+        executorEdge.value = 'wakeup'
+        flashStage('executor', msg.activity || '已回传摘要', 3000)
+      } else {
+        executorEdge.value = null
+        flashStage('executor', msg.activity || msg.status, 3000)
+      }
+    }
   }
 }
 
@@ -417,7 +504,8 @@ onMounted(async () => {
   } catch (error) {
     message.error(errorReason(error, '加载工作流失败'))
   }
-  selected.value = workflow.value?.entry_node ?? ''
+  const initialNode = typeof route.query.node === 'string' ? route.query.node : ''
+  selected.value = initialNode || workflow.value?.entry_node || ''
   connectStream()
 })
 
@@ -471,21 +559,32 @@ onBeforeUnmount(() => {
           <template #node-stage="{ id, data }">
             <div
               class="flow-card flow-card--stage"
-              :class="{ 'flow-card--selected': selected === id, 'flow-card--active': activeStages[data.stage as StageId] }"
+              :class="{
+                'flow-card--async': STAGE_META[data.stage as StageId].async,
+                'flow-card--selected': selected === id,
+                'flow-card--active': activeStages[data.stage as StageId],
+              }"
             >
-              <Handle v-if="data.stage === 'trigger'" id="in" type="target" :position="Position.Top" />
+              <template v-if="data.stage === 'executor'">
+                <Handle id="out" type="source" :position="Position.Top" class="handle--async handle--left" />
+                <Handle id="in" type="target" :position="Position.Top" class="handle--async handle--right" />
+              </template>
+              <Handle v-else-if="data.stage === 'trigger'" id="in" type="target" :position="Position.Top" />
               <div class="flow-card__head">
-                <component :is="data.stage === 'vision' ? Image : Zap" :size="15" />
+                <component :is="data.stage === 'vision' ? Image : data.stage === 'executor' ? Terminal : Zap" :size="15" />
                 <span class="flow-card__title">{{ STAGE_META[data.stage as StageId].title }}</span>
-                <span class="flow-card__kind">{{ STAGE_META[data.stage as StageId].hint }}</span>
+                <span class="flow-card__kind" :class="{ 'flow-card__kind--async': STAGE_META[data.stage as StageId].async }">
+                  {{ STAGE_META[data.stage as StageId].hint }}
+                </span>
               </div>
               <div class="flow-card__row">
-                <span>{{ catalog?.slots[data.stage]?.model || '未配置模型' }}</span>
+                <span>{{ stageModelLabel(data.stage as StageId) }}</span>
               </div>
               <div v-if="activeStages[data.stage as StageId]" class="flow-card__activity">
                 {{ stageResult[data.stage as StageId] }}
               </div>
               <Handle
+                v-if="data.stage !== 'executor'"
                 id="out"
                 type="source"
                 :position="data.stage === 'vision' ? Position.Bottom : Position.Right"
@@ -523,6 +622,10 @@ onBeforeUnmount(() => {
               <div v-if="activeNode === id && nodeActivity[id]" class="flow-card__activity">
                 {{ nodeActivity[id] }}
               </div>
+              <template v-if="id === 'actor'">
+                <Handle id="in:wakeup" type="target" :position="Position.Bottom" class="handle--async handle--left" />
+                <Handle id="out:dispatch" type="source" :position="Position.Bottom" class="handle--async handle--right" />
+              </template>
             </div>
           </template>
 
@@ -628,7 +731,13 @@ onBeforeUnmount(() => {
           <div class="slot-block">
             <span class="slot-block__label">模型槽 {{ selectedNode.model.slot }}（所有使用该槽的节点共享）</span>
             <div class="field-grid">
-              <NSelect v-model:value="slotDrafts[selectedNode.model.slot].alias" :options="providerOptions()" size="small" filterable />
+              <NSelect
+                v-model:value="slotDrafts[selectedNode.model.slot].alias"
+                :options="providerOptions()"
+                size="small"
+                filterable
+                @update:value="onProviderChange(selectedNode.model.slot)"
+              />
               <NSelect v-model:value="slotDrafts[selectedNode.model.slot].api_type" :options="apiTypeOptions(selectedNode.model.slot)" size="small" />
             </div>
             <NSelect v-model:value="slotDrafts[selectedNode.model.slot].model" :options="modelOptions(selectedNode.model.slot)" size="small" filterable tag />
@@ -638,25 +747,57 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <!-- 前置阶段 -->
+        <!-- 前置/异步阶段 -->
         <template v-else-if="selectedStage && catalog">
           <header class="inspector__head">
             <h2>{{ STAGE_META[selectedStage].title }}</h2>
+            <code v-if="STAGE_META[selectedStage].async">{{ selectedStage }} · 异步</code>
           </header>
 
           <div class="slot-block">
-            <span class="slot-block__label">模型</span>
+            <span class="slot-block__label">
+              {{ selectedStage === 'executor' ? '模型（未单独配置时跟随主模型）' : '模型' }}
+            </span>
             <div class="field-grid">
-              <NSelect v-model:value="slotDrafts[selectedStage].alias" :options="providerOptions()" size="small" filterable />
-              <NSelect v-model:value="slotDrafts[selectedStage].api_type" :options="apiTypeOptions(selectedStage)" size="small" />
+              <NSelect
+                v-model:value="slotDrafts[selectedStage].alias"
+                :options="providerOptions()"
+                size="small"
+                filterable
+                placeholder="选择服务商"
+                @update:value="onProviderChange(selectedStage)"
+              />
+              <NSelect
+                v-model:value="slotDrafts[selectedStage].api_type"
+                :options="apiTypeOptions(selectedStage)"
+                size="small"
+                placeholder="协议"
+              />
             </div>
-            <NSelect v-model:value="slotDrafts[selectedStage].model" :options="modelOptions(selectedStage)" size="small" filterable tag />
-            <NButton size="small" secondary :disabled="!slotChanged(selectedStage)" @click="applySlot(selectedStage)">
-              立即切换
-            </NButton>
+            <NSelect
+              v-model:value="slotDrafts[selectedStage].model"
+              :options="modelOptions(selectedStage)"
+              size="small"
+              filterable
+              tag
+              placeholder="选择或输入模型"
+            />
+            <div class="slot-actions">
+              <NButton size="small" secondary :disabled="!slotChanged(selectedStage)" @click="applySlot(selectedStage)">
+                立即切换
+              </NButton>
+              <NButton
+                v-if="selectedStage === 'executor' && catalog.slots.executor?.model"
+                size="small"
+                quaternary
+                @click="clearSlot('executor')"
+              >
+                跟随主模型
+              </NButton>
+            </div>
           </div>
 
-          <div class="field-grid">
+          <div v-if="catalog.settings[selectedStage]?.length" class="field-grid">
             <label v-for="item in catalog.settings[selectedStage]" :key="item.key" class="field">
               <span>{{ item.label }}</span>
               <NInputNumber
@@ -680,6 +821,15 @@ onBeforeUnmount(() => {
                 class="prompt-link"
               >
                 {{ key }}
+              </RouterLink>
+            </div>
+          </div>
+
+          <div v-if="selectedStage === 'executor'" class="field">
+            <span>沙箱运维</span>
+            <div class="prompt-links">
+              <RouterLink to="/sandbox" class="prompt-link">
+                任务审计 / 工作区 / 配额 →
               </RouterLink>
             </div>
           </div>
@@ -791,6 +941,33 @@ onBeforeUnmount(() => {
   border-style: dashed;
 }
 
+.flow-card--async {
+  min-width: 210px;
+  border-style: dashed;
+  border-color: rgba(14, 165, 233, 0.55);
+}
+
+.flow-card--async.flow-card--selected,
+.flow-card--async.flow-card--active {
+  border-color: #0ea5e9;
+}
+
+.flow-card--async.flow-card--active {
+  box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.25), var(--glass-shadow);
+}
+
+.flow-card__kind--async {
+  opacity: 0.95;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+}
+
+.flow-card--async .flow-card__activity {
+  color: #0284c7;
+}
+
 .flow-card--terminal {
   min-width: 0;
   display: flex;
@@ -862,6 +1039,28 @@ onBeforeUnmount(() => {
 .canvas :deep(.vue-flow__edge.edge--stage path) {
   stroke-dasharray: 2 4;
   opacity: 0.6;
+}
+
+.canvas :deep(.vue-flow__edge.edge--async path) {
+  stroke: rgba(14, 165, 233, 0.65);
+  stroke-dasharray: 6 3 2 3;
+}
+
+.canvas :deep(.vue-flow__edge.edge--async-active path) {
+  stroke: #0ea5e9;
+  stroke-width: 2;
+}
+
+.canvas :deep(.vue-flow__handle.handle--async) {
+  background: #0ea5e9;
+}
+
+.canvas :deep(.vue-flow__handle.handle--left) {
+  left: 28%;
+}
+
+.canvas :deep(.vue-flow__handle.handle--right) {
+  left: 72%;
 }
 
 .canvas :deep(.vue-flow__edge.edge--active path) {
@@ -972,6 +1171,12 @@ onBeforeUnmount(() => {
 .slot-block__label {
   font-size: 0.78rem;
   opacity: 0.65;
+}
+
+.slot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .prompt-links {

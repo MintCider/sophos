@@ -16,6 +16,7 @@ import aiohttp
 import asyncpg
 
 from sophos import observability, permission, prompts, runtime_config
+from sophos.agent.runs import get_run_tracker
 from sophos.config import settings
 from sophos.file_store import FileStore, FileStoreError, InvalidImageError
 from sophos.wakeup import MAX_WAKEUP_DEPTH, WakeupEvent, WakeupService
@@ -545,6 +546,11 @@ class ExecutorService:
         self._queue_event.set()
         pos = next((i + 1 for i, (_, tid) in enumerate(self._queue) if tid == task_id), 1)
         immediate = self._active_task_id is None and pos == 1
+        get_run_tracker().stage(
+            "executor",
+            conversation_id,
+            {"status": "dispatched", "task_id": task_id, "activity": "已派发" if immediate else f"排队 #{pos}"},
+        )
         return {
             "task_id": task_id,
             "status": "running" if immediate else "queued",
@@ -552,7 +558,15 @@ class ExecutorService:
             "is_master": is_master,
         }
 
-    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+    async def cancel_task(self, task_id: str, *, conversation_id: int | None = None) -> dict[str, Any]:
+        if conversation_id is not None:
+            owner_row = await self._pool.fetchrow(
+                "SELECT conversation_id FROM sandbox_tasks WHERE task_id = $1",
+                task_id,
+            )
+            if owner_row is None or int(owner_row["conversation_id"]) != int(conversation_id):
+                return {"error": f"未找到任务 {task_id}"}
+
         # Remove from pending queue if queued
         for idx, (_, tid) in enumerate(self._queue):
             if tid == task_id:
@@ -621,6 +635,11 @@ class ExecutorService:
                     err_msg,
                 )
                 if was_preempted:
+                    get_run_tracker().stage(
+                        "executor",
+                        conv_id,
+                        {"status": "wakeup", "task_id": task_id, "activity": "已抢占 · 唤醒通知"},
+                    )
                     await self._wakeup.enqueue(
                         WakeupEvent(
                             source="task_done",
@@ -637,6 +656,12 @@ class ExecutorService:
                                 "reply_to_message_id": row.get("reply_to_message_id"),
                             },
                         )
+                    )
+                else:
+                    get_run_tracker().stage(
+                        "executor",
+                        conv_id,
+                        {"status": final_status, "task_id": task_id, "activity": err_msg},
                     )
             except Exception:
                 logger.exception("Unhandled error in sandbox task %s", task_id)
@@ -656,6 +681,11 @@ class ExecutorService:
         await self._pool.execute(
             "UPDATE sandbox_tasks SET status = 'running', started_at = now() WHERE task_id = $1",
             task_id,
+        )
+        get_run_tracker().stage(
+            "executor",
+            conv_id,
+            {"status": "running", "task_id": task_id, "activity": "执行中"},
         )
         ws_row = await self._ensure_workspace_row(conv_id)
         network_mode = str(ws_row.get("network_mode") or "egress")
@@ -737,6 +767,11 @@ class ExecutorService:
                         params = {}
 
                     t_start = time.monotonic()
+                    get_run_tracker().stage(
+                        "executor",
+                        conv_id,
+                        {"status": "running", "task_id": task_id, "activity": f"第 {round_idx} 轮 · {tname}"},
+                    )
                     try:
                         result = await self._run_executor_tool(
                             tname,
@@ -823,6 +858,15 @@ class ExecutorService:
         )
 
         # Wake up Actor asynchronously with concise brief!
+        get_run_tracker().stage(
+            "executor",
+            conv_id,
+            {
+                "status": "wakeup",
+                "task_id": task_id,
+                "activity": "已完成 · 唤醒回复" if final_status == "completed" else "失败 · 唤醒回复",
+            },
+        )
         await self._wakeup.enqueue(
             WakeupEvent(
                 source="task_done",

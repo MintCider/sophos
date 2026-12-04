@@ -73,7 +73,6 @@ from sophos.tools.stickers import STICKER_TOOLS
 from sophos.tools.vision import VISION_TOOLS
 from sophos.tools.web import WEB_TOOLS
 from sophos.vision import process_message_images
-from sophos.wakeup import MAX_WAKEUP_DEPTH
 
 logger = logging.getLogger("sophos")
 
@@ -643,27 +642,15 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         allowed = set(whitelist)
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] in allowed]
 
-    # 条件工具过滤（API key / provider 未配置或无权限时隐藏）
+    # 条件工具过滤（仅按全局能力/服务可用性过滤，禁止按发言人或临时轮次状态增删，避免击穿前缀缓存）
     _disabled: set[str] = set()
     _disabled.update(tool for tool in search_providers.TOOL_CAPABILITY if search_providers.resolve(tool) is None)
     if not vision_provider:
         _disabled.add("view_image")
 
     executor_service = getattr(ctx, "executor_service", None)
-    sandbox_uid = tool_context["sandbox_user_id"]
-    can_sandbox = False
-    if executor_service is not None and executor_service.is_available() and sandbox_uid is not None:
-        can_sandbox = await _perm.has_permission(
-            _pool,
-            int(sandbox_uid),
-            _scope_type,
-            _scope_id,
-            "sandbox.exec",
-        )
-    if not can_sandbox:
+    if executor_service is None or not executor_service.is_available():
         _disabled.update(SANDBOX_TOOL_NAMES)
-    elif int(tool_context["wakeup_depth"]) >= MAX_WAKEUP_DEPTH:
-        _disabled.add("dispatch_task")
 
     if _disabled:
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] not in _disabled]

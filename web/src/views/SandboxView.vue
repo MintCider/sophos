@@ -3,7 +3,6 @@ import {
   NButton,
   NCard,
   NEmpty,
-  NInput,
   NInputNumber,
   NPopconfirm,
   NSelect,
@@ -29,7 +28,8 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-vue-next'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import api from '@/api'
 import SubjectAvatar from '@/components/SubjectAvatar.vue'
 
@@ -100,12 +100,6 @@ interface SandboxTaskItem {
   created_at: string | null
 }
 
-interface ProviderOptionItem {
-  alias: string
-  base_urls: Record<string, string>
-  models?: string[]
-}
-
 const message = useMessage()
 const activeTab = ref<'tasks' | 'workspaces' | 'quotas'>('tasks')
 const loading = ref(false)
@@ -115,11 +109,6 @@ const workspaces = ref<WorkspaceItem[]>([])
 const tasks = ref<SandboxTaskItem[]>([])
 const taskStatusFilter = ref('')
 const expandedTask = ref('')
-
-// Executor model slot editor
-const providers = ref<ProviderOptionItem[]>([])
-const slotForm = reactive({ alias: '', model: '', api_type: 'openai' })
-const slotSaving = ref(false)
 
 // Quota settings form
 const quotaForm = reactive<Record<string, number>>({
@@ -147,16 +136,6 @@ const taskStatusOptions = [
   { label: '被抢占', value: 'preempted' },
   { label: '已取消', value: 'cancelled' },
 ]
-
-const apiTypeOptions = [
-  { label: 'OpenAI', value: 'openai' },
-  { label: 'Gemini', value: 'gemini' },
-  { label: 'Anthropic', value: 'anthropic' },
-]
-
-const providerOptions = computed(() =>
-  providers.value.map((p) => ({ label: p.alias, value: p.alias })),
-)
 
 function errorText(err: any, fallback: string) {
   return err?.response?.data?.error ?? err?.response?.data?.reason ?? fallback
@@ -190,9 +169,6 @@ async function loadOverview() {
   const { data } = await api.get<SandboxOverview>('/sandbox/overview')
   overview.value = data
   Object.assign(quotaForm, data.settings)
-  slotForm.alias = data.executor_slot.alias || ''
-  slotForm.model = data.executor_slot.model || ''
-  slotForm.api_type = data.executor_slot.api_type || 'openai'
 }
 
 async function loadWorkspaces() {
@@ -207,13 +183,6 @@ async function loadTasks() {
   tasks.value = data.items ?? []
 }
 
-async function loadProviders() {
-  try {
-    const { data } = await api.get('/providers')
-    providers.value = data.providers ?? []
-  } catch { /* ignore */ }
-}
-
 async function refreshAll() {
   loading.value = true
   try {
@@ -222,27 +191,6 @@ async function refreshAll() {
     message.error(errorText(err, '加载沙箱状态失败'))
   } finally {
     loading.value = false
-  }
-}
-
-async function saveExecutorSlot() {
-  if (!slotForm.alias || !slotForm.model.trim()) {
-    message.warning('请选择服务商并填写模型名')
-    return
-  }
-  slotSaving.value = true
-  try {
-    const { data } = await api.put('/workflows/slots/executor', {
-      alias: slotForm.alias,
-      model: slotForm.model.trim(),
-      api_type: slotForm.api_type,
-    })
-    message.success(data.message || '已更新 Executor 模型槽')
-    await loadOverview()
-  } catch (err) {
-    message.error(errorText(err, '更新 Executor 模型槽失败'))
-  } finally {
-    slotSaving.value = false
   }
 }
 
@@ -312,7 +260,6 @@ async function cancelTask(taskId: string) {
 
 watch(taskStatusFilter, () => void loadTasks())
 onMounted(() => {
-  void loadProviders()
   void refreshAll()
 })
 </script>
@@ -347,36 +294,19 @@ onMounted(() => {
       </NCard>
 
       <NCard size="small" class="panel-card">
-        <div class="card-label">
-          Executor 模型槽
-          <NText depth="3" style="font-weight: 400; margin-left: 6px">
-            （未单独配置时自动回退主模型 {{ overview.default_slot.alias }} / {{ overview.default_slot.model }}）
-          </NText>
-        </div>
-        <div class="slot-row">
-          <NSelect
-            v-model:value="slotForm.alias"
-            :options="providerOptions"
-            size="small"
-            placeholder="服务商"
-            style="width: 140px"
-          />
-          <NInput
-            v-model:value="slotForm.model"
-            size="small"
-            placeholder="模型名"
-            style="flex: 1; min-width: 150px"
-          />
-          <NSelect
-            v-model:value="slotForm.api_type"
-            :options="apiTypeOptions"
-            size="small"
-            style="width: 110px"
-          />
-          <NButton size="small" type="primary" :loading="slotSaving" @click="saveExecutorSlot">
-            <template #icon><Save :size="14" /></template>
-            保存
-          </NButton>
+        <div class="card-label">Executor 模型</div>
+        <div class="status-row">
+          <template v-if="overview.executor_slot.model">
+            <NTag type="info" size="small" :bordered="false">独立模型</NTag>
+            <code>{{ overview.executor_slot.alias }} / {{ overview.executor_slot.model }}</code>
+          </template>
+          <template v-else>
+            <NTag size="small" :bordered="false">跟随主模型</NTag>
+            <code>{{ overview.default_slot.alias }} / {{ overview.default_slot.model }}</code>
+          </template>
+          <RouterLink :to="{ path: '/workflows', query: { node: 'stage:executor' } }" class="wf-link">
+            前往工作流配置 →
+          </RouterLink>
         </div>
       </NCard>
     </div>
@@ -603,12 +533,22 @@ onMounted(() => {
 }
 
 .status-row,
-.slot-row,
 .toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.wf-link {
+  margin-left: auto;
+  font-size: 0.82rem;
+  color: var(--brand-gradient-start);
+  text-decoration: none;
+}
+
+.wf-link:hover {
+  text-decoration: underline;
 }
 
 .toolbar {

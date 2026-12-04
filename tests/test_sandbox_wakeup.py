@@ -418,6 +418,7 @@ class TestSandboxHTTPAPI(unittest.IsolatedAsyncioTestCase):
 
         provider_mgr = MagicMock()
         provider_mgr.current_info = MagicMock(return_value={"alias": "p1", "model": "m1", "api_type": "openai"})
+        provider_mgr.clear_executor = AsyncMock(return_value="已重置 executor 为跟随主模型")
 
         app = await create_app(
             pool=MagicMock(),
@@ -432,6 +433,50 @@ class TestSandboxHTTPAPI(unittest.IsolatedAsyncioTestCase):
                 body = await resp.json()
                 self.assertEqual(body["runner"]["status"], "ok")
                 self.assertIn("sandbox_user_memory_mb", body["settings"])
+
+                del_resp = await client.delete("/api/workflows/slots/executor")
+                self.assertEqual(del_resp.status, 200)
+                provider_mgr.clear_executor.assert_awaited_once()
+
+
+class TestSandboxToolExecutionGuards(unittest.IsolatedAsyncioTestCase):
+    async def test_permission_and_wakeup_depth_enforced_at_execution(self) -> None:
+        from sophos.tools.sandbox import CancelTaskTool, CheckTasksTool, DispatchTaskTool
+        from sophos.wakeup import MAX_WAKEUP_DEPTH
+
+        executor = MagicMock()
+        executor.is_available = MagicMock(return_value=True)
+        executor.dispatch_task = AsyncMock(return_value={"task_id": "t1", "status": "queued"})
+        executor.cancel_task = AsyncMock(return_value={"task_id": "t1", "status": "cancelled"})
+
+        ctx = {
+            "pool": MagicMock(),
+            "conversation_id": 10,
+            "user_id": 2,
+            "sandbox_user_id": 2,
+            "wakeup_depth": 0,
+            "executor_service": executor,
+        }
+
+        with patch("sophos.tools.sandbox.permission.has_permission", new=AsyncMock(return_value=False)):
+            r1 = await DispatchTaskTool().execute({"goal": "test"}, ctx)
+            r2 = await CheckTasksTool().execute({}, ctx)
+            r3 = await CancelTaskTool().execute({"task_id": "t1"}, ctx)
+            self.assertIn("sandbox.exec", r1["error"])
+            self.assertIn("sandbox.exec", r2["error"])
+            self.assertIn("sandbox.exec", r3["error"])
+            executor.dispatch_task.assert_not_awaited()
+            executor.cancel_task.assert_not_awaited()
+
+        with patch("sophos.tools.sandbox.permission.has_permission", new=AsyncMock(return_value=True)):
+            deep_ctx = {**ctx, "wakeup_depth": MAX_WAKEUP_DEPTH}
+            r_deep = await DispatchTaskTool().execute({"goal": "loop"}, deep_ctx)
+            self.assertIn("递归深度", r_deep["error"])
+            executor.dispatch_task.assert_not_awaited()
+
+            r_cancel = await CancelTaskTool().execute({"task_id": "t1"}, ctx)
+            self.assertEqual(r_cancel["status"], "cancelled")
+            executor.cancel_task.assert_awaited_once_with("t1", conversation_id=10)
 
 
 if __name__ == "__main__":

@@ -5,10 +5,28 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from sophos import permission
 from sophos.sandbox import ExecutorService, SandboxError
 from sophos.tools.base import Tool
+from sophos.wakeup import MAX_WAKEUP_DEPTH
 
 SANDBOX_TOOL_NAMES = frozenset({"dispatch_task", "check_tasks", "cancel_task"})
+
+
+async def _check_sandbox_permission(context: dict[str, Any]) -> dict[str, Any] | None:
+    uid = context.get("sandbox_user_id", context.get("user_id"))
+    if uid is None:
+        return {"error": "当前触发来源没有 sandbox.exec 权限"}
+    allowed = await permission.has_permission(
+        context["pool"],
+        int(uid),
+        "conversation",
+        int(context["conversation_id"]),
+        "sandbox.exec",
+    )
+    if not allowed:
+        return {"error": "当前触发用户没有 sandbox.exec 权限，无法执行沙箱操作"}
+    return None
 
 
 class DispatchTaskTool(Tool):
@@ -60,6 +78,11 @@ class DispatchTaskTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+        if err := await _check_sandbox_permission(context):
+            return err
+        wakeup_depth = int(context.get("wakeup_depth") or 0)
+        if wakeup_depth >= MAX_WAKEUP_DEPTH:
+            return {"error": "已达到自动唤醒链递归深度上限，当前轮次不可继续派发新的沙箱任务"}
         executor: ExecutorService | None = context.get("executor_service")
         if executor is None or not executor.is_available():
             return {"error": "沙箱执行服务未启用"}
@@ -74,7 +97,7 @@ class DispatchTaskTool(Tool):
                 reply_to_message_id=(
                     int(params["reply_to_message_id"]) if params.get("reply_to_message_id") is not None else None
                 ),
-                wakeup_depth=int(context.get("wakeup_depth") or 0),
+                wakeup_depth=wakeup_depth,
             )
         except SandboxError as exc:
             return {"error": str(exc)}
@@ -117,6 +140,8 @@ class CheckTasksTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+        if err := await _check_sandbox_permission(context):
+            return err
         pool = context["pool"]
         conv_id = int(context["conversation_id"])
         task_id = params.get("task_id")
@@ -174,10 +199,15 @@ class CancelTaskTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+        if err := await _check_sandbox_permission(context):
+            return err
         executor: ExecutorService | None = context.get("executor_service")
         if executor is None:
             return {"error": "沙箱执行服务未启用"}
-        return await executor.cancel_task(str(params["task_id"]))
+        return await executor.cancel_task(
+            str(params["task_id"]),
+            conversation_id=int(context["conversation_id"]),
+        )
 
 
 def _serialize_task(row: Any) -> dict[str, Any]:
