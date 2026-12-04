@@ -13,6 +13,7 @@ from sophos.tools.image_gen import (
     load_image_config,
     parse_request_timeout,
     persist_image_config,
+    validate_image_slots,
 )
 from sophos.tools.registry import UNSAFE_DISABLE_TOOLS, ToolRegistry
 
@@ -66,7 +67,7 @@ async def list_tools(request: web.Request) -> web.Response:
 
     custom_rows = await pool.fetch(
         """
-        SELECT name, display_name, provider_alias, model_name, api_type, send_as, enabled
+        SELECT name, display_name, provider_alias, model_name, api_type, send_as, config, enabled
         FROM custom_tools
         """
     )
@@ -78,12 +79,21 @@ async def list_tools(request: web.Request) -> web.Response:
         custom = custom_configs.get(info["name"])
         if custom is not None:
             info["enabled"] = custom["enabled"]
+            raw_cfg = custom.get("config")
+            if isinstance(raw_cfg, str):
+                try:
+                    raw_cfg = json.loads(raw_cfg)
+                except json.JSONDecodeError:
+                    raw_cfg = {}
+            cfg_dict = raw_cfg if isinstance(raw_cfg, dict) else {}
             info["custom_config"] = {
                 "display_name": custom["display_name"],
                 "provider_alias": custom["provider_alias"],
                 "model_name": custom["model_name"],
                 "api_type": custom["api_type"],
                 "send_as": custom["send_as"],
+                "default_slot": cfg_dict.get("default_slot"),
+                "slots": cfg_dict.get("slots") or [],
             }
         else:
             info["enabled"] = info["is_builtin"]
@@ -250,17 +260,44 @@ async def get_image_generation_config(request: web.Request) -> web.Response:
 
 @routes.put("/api/tools/image-generation")
 async def update_image_generation_config(request: web.Request) -> web.Response:
-    """更新图像生成工具配置。"""
+    """更新图像生成工具配置（支持多槽位与单槽位兼容载荷）。"""
     pool: asyncpg.Pool = request.app["pool"]
     payload = await request.json()
+
+    send_as = payload.get("send_as", "image_url")
+    description = payload.get("description") or _DEFAULT_DESCRIPTION
+    enabled = bool(payload.get("enabled", False))
+
+    if "slots" in payload:
+        try:
+            slots = validate_image_slots(payload.get("slots"))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(reason=str(exc)) from exc
+
+        for slot in slots:
+            exists = await pool.fetchval(
+                "SELECT 1 FROM llm_providers WHERE alias = $1",
+                slot["provider_alias"],
+            )
+            if not exists:
+                raise web.HTTPBadRequest(reason=f"供应商 '{slot['provider_alias']}' 不存在")
+
+        await persist_image_config(
+            pool,
+            {
+                "slots": slots,
+                "default_slot": payload.get("default_slot"),
+                "send_as": send_as,
+                "description": description,
+                "enabled": enabled,
+            },
+        )
+        return web.json_response({"message": "图像生成工具配置已更新"})
 
     provider_alias = payload.get("provider_alias") or None
     model_name = payload.get("model_name") or None
     api_type = payload.get("api_type", "openai")
-    send_as = payload.get("send_as", "image_url")
-    description = payload.get("description") or _DEFAULT_DESCRIPTION
     request_timeout = _coerce_request_timeout(payload.get("request_timeout"))
-    enabled = bool(payload.get("enabled", False))
 
     if api_type not in _IMAGE_API_TYPES:
         raise web.HTTPBadRequest(reason="api_type 必须是 openai 或 gemini")

@@ -51,17 +51,21 @@ def collector_actor_workflow() -> WorkflowDefinition:
                 title="回复",
                 system_prompt="{{prompt.persona.system}}",
                 instructions=(
-                    "根据完整对话和读取工具历史完成请求。只使用当前开放的输出工具。"
-                    "若缺少必要信息，调用 request_more_information 返回收集节点。"
+                    "根据完整对话和工具历史完成请求。"
+                    "手头已有工具直接调用；仅当缺外部或历史信息且当前无对应工具时，"
+                    "才调用 request_more_information 交给收集节点。"
                 ),
                 model=ModelPolicy(slot="default", require_tool_call=True),
-                tools=ToolPolicy(include_categories=("output",)),
+                tools=ToolPolicy(
+                    include_categories=("output",),
+                    include_names=("list_image_assets", "check_image_queue", "view_image"),
+                ),
                 cache=CachePolicy(scope="conversation"),
                 input_ports=(PortSpec("collected"),),
                 output_ports=(
                     PortSpec(
                         "request_more_information",
-                        "现有工具结果不足时，列出需要补充的具体信息。",
+                        "需补充外部或历史信息且当前无对应工具时调用；已有工具直接调，勿回退。",
                         payload_schema={
                             "type": "object",
                             "properties": {

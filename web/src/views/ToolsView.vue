@@ -14,13 +14,24 @@ import {
 import {
   ChevronDown,
   ChevronRight,
+  Plus,
   RotateCcw,
   Save,
+  Trash2,
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
 import api from '@/api'
 
 type ApiType = 'openai' | 'gemini'
+
+interface ImageSlot {
+  name: string
+  provider_alias: string
+  model_name: string
+  api_type: ApiType
+  request_timeout: number
+  description: string
+}
 
 interface CustomConfig {
   display_name: string
@@ -28,7 +39,9 @@ interface CustomConfig {
   model_name: string | null
   api_type: ApiType
   send_as: string
-  request_timeout: number
+  request_timeout?: number
+  default_slot?: string | null
+  slots?: ImageSlot[]
 }
 
 interface ToolInfo {
@@ -61,12 +74,10 @@ interface ToolGroup {
 }
 
 interface ImageConfig {
-  provider_alias: string | null
-  model_name: string
-  api_type: ApiType
   send_as: string
-  request_timeout: number
   description: string
+  default_slot: string
+  slots: ImageSlot[]
   available_providers: string[]
   provider_models: Record<string, string[]>
 }
@@ -85,12 +96,10 @@ const descDrafts = reactive<Record<string, string>>({})
 // 图像生成配置草稿（展开即加载）
 const imageConfigLoaded = ref(false)
 const imageConfig = reactive<ImageConfig>({
-  provider_alias: '',
-  model_name: '',
-  api_type: 'openai',
   send_as: 'image_url',
-  request_timeout: 600,
   description: '',
+  default_slot: '',
+  slots: [],
   available_providers: [],
   provider_models: {},
 })
@@ -98,11 +107,6 @@ const imageConfig = reactive<ImageConfig>({
 const apiTypeOptions = [
   { label: 'OpenAI', value: 'openai' },
   { label: 'Gemini', value: 'gemini' },
-]
-
-const sendAsOptions = [
-  { label: '图片消息', value: 'image_url' },
-  { label: '文本链接', value: 'text' },
 ]
 
 const toolCount = computed(() =>
@@ -113,15 +117,42 @@ const providerOptions = computed(() =>
   imageConfig.available_providers.map((alias) => ({ label: alias, value: alias })),
 )
 
-const modelOptions = computed(() => {
-  const alias = imageConfig.provider_alias || ''
-  const models = imageConfig.provider_models[alias] ?? []
+function slotModelOptions(slot: ImageSlot) {
+  const models = imageConfig.provider_models[slot.provider_alias] ?? []
   const options = models.map((model) => ({ label: model, value: model }))
-  if (imageConfig.model_name && !models.includes(imageConfig.model_name)) {
-    options.unshift({ label: imageConfig.model_name, value: imageConfig.model_name })
+  if (slot.model_name && !models.includes(slot.model_name)) {
+    options.unshift({ label: slot.model_name, value: slot.model_name })
   }
   return options
-})
+}
+
+function addImageSlotRow() {
+  const used = new Set(imageConfig.slots.map((s) => s.name))
+  let idx = imageConfig.slots.length + 1
+  let candidate = idx === 1 ? 'default' : `slot${idx}`
+  while (used.has(candidate)) {
+    idx += 1
+    candidate = `slot${idx}`
+  }
+  imageConfig.slots.push({
+    name: candidate,
+    provider_alias: imageConfig.available_providers[0] ?? '',
+    model_name: '',
+    api_type: 'openai',
+    request_timeout: 600,
+    description: '',
+  })
+  if (!imageConfig.default_slot) {
+    imageConfig.default_slot = candidate
+  }
+}
+
+function removeImageSlotRow(index: number) {
+  const removed = imageConfig.slots.splice(index, 1)[0]
+  if (removed && imageConfig.default_slot === removed.name) {
+    imageConfig.default_slot = imageConfig.slots[0]?.name ?? ''
+  }
+}
 
 function searchOptions(tool: ToolInfo) {
   return [
@@ -144,6 +175,13 @@ async function saveSearchProvider(tool: ToolInfo, alias: string) {
 
 function imageBinding(tool: ToolInfo): string {
   const cfg = tool.custom_config
+  const slots = cfg?.slots ?? []
+  if (slots.length > 1) {
+    return `${slots.map((s) => s.name).join(' / ')} (${slots.length} 槽位)`
+  }
+  if (slots.length === 1) {
+    return `${slots[0].provider_alias} / ${slots[0].model_name}`
+  }
   if (!cfg?.provider_alias || !cfg.model_name) return ''
   return `${cfg.provider_alias} / ${cfg.model_name}`
 }
@@ -220,12 +258,17 @@ async function loadImageConfig() {
   try {
     const { data } = await api.get('/tools/image-generation')
     const cfg = data.config
-    imageConfig.provider_alias = cfg.provider_alias ?? ''
-    imageConfig.model_name = cfg.model_name ?? ''
-    imageConfig.api_type = (cfg.api_type ?? 'openai') as ApiType
     imageConfig.send_as = cfg.send_as ?? 'image_url'
-    imageConfig.request_timeout = cfg.request_timeout ?? 600
     imageConfig.description = cfg.description ?? ''
+    imageConfig.default_slot = cfg.default_slot ?? ''
+    imageConfig.slots = (cfg.slots ?? []).map((s: any) => ({
+      name: s.name ?? 'default',
+      provider_alias: s.provider_alias ?? '',
+      model_name: s.model_name ?? '',
+      api_type: (s.api_type ?? 'openai') as ApiType,
+      request_timeout: s.request_timeout ?? 600,
+      description: s.description ?? '',
+    }))
     imageConfig.available_providers = cfg.available_providers ?? []
     imageConfig.provider_models = cfg.provider_models ?? {}
     imageConfigLoaded.value = true
@@ -236,17 +279,23 @@ async function loadImageConfig() {
 
 async function saveImageConfig(tool: ToolInfo) {
   try {
-    // enabled 跟随当前工具的启用状态（顶部开关），不在此面板里管理
+    const slots = imageConfig.slots.map((s) => ({
+      name: s.name.trim().toLowerCase(),
+      provider_alias: s.provider_alias,
+      model_name: s.model_name,
+      api_type: s.api_type,
+      request_timeout: s.request_timeout,
+      description: s.description.trim(),
+    }))
     await api.put('/tools/image-generation', {
-      provider_alias: imageConfig.provider_alias || null,
-      model_name: imageConfig.model_name || null,
-      api_type: imageConfig.api_type,
+      slots,
+      default_slot: imageConfig.default_slot || slots[0]?.name || null,
       send_as: imageConfig.send_as,
-      request_timeout: imageConfig.request_timeout,
       description: imageConfig.description,
       enabled: tool.enabled,
     })
     message.success('图像生成配置已保存')
+    await loadImageConfig()
     await loadTools()
   } catch (error: any) {
     message.error(error?.response?.data?.reason ?? '保存配置失败')
@@ -378,73 +427,123 @@ onMounted(loadTools)
                 class="panel-section"
               >
                 <div class="section-header">
-                  <span>图像生成配置</span>
-                  <NText v-if="imageConfig.provider_alias && imageConfig.model_name" depth="3" class="section-hint">
-                    {{ imageConfig.provider_alias }} / {{ imageConfig.model_name }}
+                  <span>生图槽位配置</span>
+                  <NText v-if="imageConfig.slots.length" depth="3" class="section-hint">
+                    共 {{ imageConfig.slots.length }} 个槽位（默认：{{ imageConfig.default_slot || imageConfig.slots[0]?.name }}）
                   </NText>
                 </div>
 
                 <div v-if="!imageConfigLoaded" class="panel-loading">加载中...</div>
 
                 <template v-else>
-                  <div class="config-grid">
-                    <label class="config-label">
-                      <span>供应商</span>
-                      <NSelect
-                        v-model:value="imageConfig.provider_alias"
-                        :options="providerOptions"
-                        placeholder="选择供应商"
-                        clearable
-                        filterable
-                      />
-                    </label>
+                  <div v-if="!imageConfig.slots.length" class="panel-loading">
+                    尚未添加生图槽位，点击下方按钮新增。
+                  </div>
+
+                  <div
+                    v-for="(slot, idx) in imageConfig.slots"
+                    :key="idx"
+                    class="slot-card"
+                  >
+                    <div class="slot-card-header">
+                      <NSpace align="center" :size="8">
+                        <NInput
+                          v-model:value="slot.name"
+                          size="small"
+                          placeholder="槽位名，如 gpt / banana"
+                          style="width: 160px"
+                        />
+                        <NTag
+                          v-if="imageConfig.default_slot === slot.name"
+                          size="small"
+                          type="success"
+                          :bordered="false"
+                        >
+                          默认
+                        </NTag>
+                        <NButton
+                          v-else
+                          size="tiny"
+                          quaternary
+                          @click="imageConfig.default_slot = slot.name"
+                        >
+                          设为默认
+                        </NButton>
+                      </NSpace>
+                      <NButton
+                        size="tiny"
+                        quaternary
+                        type="error"
+                        @click="removeImageSlotRow(idx)"
+                      >
+                        <template #icon><Trash2 :size="14" /></template>
+                        删除
+                      </NButton>
+                    </div>
+
+                    <div class="config-grid">
+                      <label class="config-label">
+                        <span>供应商</span>
+                        <NSelect
+                          v-model:value="slot.provider_alias"
+                          :options="providerOptions"
+                          placeholder="选择供应商"
+                          filterable
+                        />
+                      </label>
+
+                      <label class="config-label">
+                        <span>接口标准</span>
+                        <NSelect
+                          v-model:value="slot.api_type"
+                          :options="apiTypeOptions"
+                        />
+                      </label>
+
+                      <label class="config-label">
+                        <span>模型名称</span>
+                        <NSelect
+                          v-model:value="slot.model_name"
+                          :options="slotModelOptions(slot)"
+                          placeholder="选择或输入模型"
+                          filterable
+                          tag
+                        />
+                      </label>
+
+                      <label class="config-label">
+                        <span>请求超时（秒）</span>
+                        <NInputNumber
+                          v-model:value="slot.request_timeout"
+                          :min="5"
+                          :max="3600"
+                          :step="30"
+                        />
+                      </label>
+                    </div>
 
                     <label class="config-label">
-                      <span>接口标准</span>
-                      <NSelect
-                        v-model:value="imageConfig.api_type"
-                        :options="apiTypeOptions"
-                      />
-                    </label>
-
-                    <label class="config-label">
-                      <span>模型名称</span>
-                      <NSelect
-                        v-model:value="imageConfig.model_name"
-                        :options="modelOptions"
-                        placeholder="选择或输入模型"
-                        filterable
-                        tag
-                        clearable
-                      />
-                    </label>
-
-                    <label class="config-label">
-                      <span>发送方式</span>
-                      <NSelect
-                        v-model:value="imageConfig.send_as"
-                        :options="sendAsOptions"
-                      />
-                    </label>
-
-                    <label class="config-label">
-                      <span>请求超时（秒）</span>
-                      <NInputNumber
-                        v-model:value="imageConfig.request_timeout"
-                        :min="5"
-                        :max="3600"
-                        :step="30"
+                      <span>能力特点与适用场景（给模型选型用）</span>
+                      <NInput
+                        v-model:value="slot.description"
+                        type="textarea"
+                        :autosize="{ minRows: 2, maxRows: 5 }"
+                        placeholder="描述该模型的长短板与适用场景，供模型在多槽位间自主选择..."
                       />
                     </label>
                   </div>
 
                   <p class="config-tip">
-                    OpenAI 标准调用 <code>/images/generations</code> 与 <code>/images/edits</code>；Gemini
+                    OpenAI 自动调用 <code>/images/generations</code> 与 <code>/images/edits</code>；Gemini
                     非 Imagen 模型自动调用 <code>:generateContent</code>（支持改图与多图融合），Imagen 模型调用
                     <code>:generateImages</code>。
                   </p>
 
                   <div class="action-row">
+                    <NButton size="small" @click="addImageSlotRow">
+                      <template #icon><Plus :size="14" /></template>
+                      添加生图槽位
+                    </NButton>
                     <div class="spacer" />
                     <NButton
                       size="small"
@@ -738,6 +837,22 @@ onMounted(loadTools)
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+.slot-card {
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(127, 127, 148, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.slot-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .config-label {

@@ -13,6 +13,10 @@ class CorrectImageDescriptionTool(Tool):
     """
 
     @property
+    def category(self) -> str:
+        return "output"
+
+    @property
     def group(self) -> str:
         return "vision"
 

@@ -14,7 +14,15 @@ from sophos.api import create_app
 from sophos.file_store import FileStore, StoredFile
 from sophos.media_prep import prepare_mask_image, prepare_reference_images
 from sophos.tools.image_assets import DeleteImageAssetTool, ListImageAssetsTool, SaveImageAssetTool
-from sophos.tools.image_gen import ImageGenerationTool, _generate_and_send
+from sophos.tools.image_gen import (
+    ImageGenerationTool,
+    _generate_and_send,
+    _sync_slot_cache,
+    add_image_slot,
+    format_image_binding,
+    persist_image_config,
+)
+from sophos.tools.vision import CorrectImageDescriptionTool
 from sophos.tools.web import ViewImageTool
 from tests.test_file_store import _FakeFilePool, _make_png
 
@@ -363,6 +371,200 @@ class ImageAssetToolsAndRoutesTests(unittest.IsolatedAsyncioTestCase):
 
                     del_resp = await client.delete(f"/api/image-assets/{created['id']}")
                     self.assertEqual(del_resp.status, 200)
+
+
+class MultiSlotImageGenTests(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        _sync_slot_cache([], None)
+
+    async def test_multi_slot_schema_and_routing(self) -> None:
+        slots = [
+            {
+                "name": "gpt",
+                "provider_alias": "OpenLux",
+                "model_name": "gpt-image-2.6-sunburst",
+                "api_type": "openai",
+                "request_timeout": 600,
+                "description": "排版精准、局部改图稳",
+            },
+            {
+                "name": "banana",
+                "provider_alias": "OpenLux",
+                "model_name": "gemini-nano-banana-2.1",
+                "api_type": "gemini",
+                "request_timeout": 600,
+                "description": "光影质感强、支持4K与多图融合",
+            },
+        ]
+        _sync_slot_cache(slots, "gpt")
+        tool = ImageGenerationTool()
+        slot_param = tool.parameters["properties"]["slot"]
+        self.assertEqual(slot_param["enum"], ["gpt", "banana"])
+        self.assertIn("排版精准", slot_param["description"])
+        self.assertIn("光影质感强", slot_param["description"])
+
+        pool = AsyncMock()
+        pool.fetchrow.side_effect = [
+            {
+                "name": "generate_image",
+                "display_name": "图像生成",
+                "description": "desc",
+                "provider_alias": "OpenLux",
+                "model_name": "gpt-image-2.6-sunburst",
+                "api_type": "openai",
+                "send_as": "image_url",
+                "config": {"request_timeout": 600, "default_slot": "gpt", "slots": slots},
+                "enabled": True,
+            },
+            {
+                "base_urls": {
+                    "openai": "https://api.openlux.ai/v1",
+                    "gemini": "https://api.openlux.ai/v1beta",
+                },
+                "api_key": "k",
+            },
+        ]
+        captured: dict = {}
+
+        async def fake_gen(**kwargs):
+            captured.update(kwargs)
+
+        with (
+            patch("sophos.tools.image_gen._generate_and_send", fake_gen),
+            patch("sophos.tools.image_gen._register_generation_task", AsyncMock(return_value="img_slot1")),
+        ):
+            res = await tool.execute({"prompt": "cat", "slot": "banana"}, {"pool": pool, "conversation_id": 1})
+            await __import__("asyncio").sleep(0)
+
+        self.assertEqual(res["slot"], "banana")
+        self.assertEqual(res["model"], "gemini-nano-banana-2.1")
+        self.assertEqual(captured["api_type"], "gemini")
+        self.assertEqual(captured["model_name"], "gemini-nano-banana-2.1")
+
+        # Unknown slot returns clear error
+        pool.fetchrow.side_effect = [
+            {
+                "name": "generate_image",
+                "display_name": "图像生成",
+                "description": "desc",
+                "provider_alias": "OpenLux",
+                "model_name": "gpt-image-2.6-sunburst",
+                "api_type": "openai",
+                "send_as": "image_url",
+                "config": {"request_timeout": 600, "default_slot": "gpt", "slots": slots},
+                "enabled": True,
+            }
+        ]
+        err = await tool.execute({"prompt": "cat", "slot": "nope"}, {"pool": pool, "conversation_id": 1})
+        self.assertIn("未知绘图槽位", err["error"])
+
+    async def test_add_slot_and_format_binding(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.side_effect = [
+            {"alias": "OpenLux", "base_urls": {"gemini": "https://api.openlux.ai/v1beta"}},
+            {
+                "name": "generate_image",
+                "display_name": "图像生成",
+                "description": "desc",
+                "provider_alias": "OpenLux",
+                "model_name": "gpt-image-2.6-sunburst",
+                "api_type": "openai",
+                "send_as": "image_url",
+                "config": {"request_timeout": 600},
+                "enabled": True,
+            },
+            {
+                "name": "generate_image",
+                "display_name": "图像生成",
+                "description": "desc",
+                "provider_alias": "OpenLux",
+                "model_name": "gpt-image-2.6-sunburst",
+                "api_type": "openai",
+                "send_as": "image_url",
+                "config": {"request_timeout": 600},
+                "enabled": True,
+            },
+        ]
+        with patch("sophos.tools.image_gen._after_image_config_change"):
+            msg = await add_image_slot(
+                pool,
+                "banana",
+                "OpenLux",
+                "gemini-nano-banana-2.1",
+                api_type="gemini",
+                description="高分辨率多图融合",
+            )
+        self.assertIn("已添加生图槽位 'banana'", msg)
+
+        formatted = format_image_binding(
+            {
+                "enabled": True,
+                "default_slot": "gpt",
+                "slots": [
+                    {
+                        "name": "gpt",
+                        "provider_alias": "OpenLux",
+                        "model_name": "gpt-image-2.6-sunburst",
+                        "api_type": "openai",
+                        "request_timeout": 600,
+                        "description": "排版精准",
+                    },
+                    {
+                        "name": "banana",
+                        "provider_alias": "OpenLux",
+                        "model_name": "gemini-nano-banana-2.1",
+                        "api_type": "gemini",
+                        "request_timeout": 600,
+                        "description": "质感好",
+                    },
+                ],
+            }
+        )
+        self.assertIn("gpt [默认]", formatted)
+        self.assertIn("banana", formatted)
+
+    def test_correct_image_description_is_output_and_actor_has_read_helpers(self) -> None:
+        from sophos.agent.presets import collector_actor_workflow
+
+        self.assertEqual(CorrectImageDescriptionTool().category, "output")
+        wf = collector_actor_workflow()
+        actor = next(n for n in wf.nodes if n.node_id == "actor")
+        self.assertIn("list_image_assets", actor.tools.include_names)
+        self.assertIn("check_image_queue", actor.tools.include_names)
+        self.assertIn("view_image", actor.tools.include_names)
+
+    async def test_persist_image_config_supports_multi_slots(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.return_value = None
+        with patch("sophos.tools.image_gen._after_image_config_change"):
+            saved = await persist_image_config(
+                pool,
+                {
+                    "slots": [
+                        {
+                            "name": "gpt",
+                            "provider_alias": "OpenLux",
+                            "model_name": "gpt-image-2.6-sunburst",
+                            "api_type": "openai",
+                            "request_timeout": 600,
+                            "description": "A",
+                        },
+                        {
+                            "name": "banana",
+                            "provider_alias": "OpenLux",
+                            "model_name": "gemini-nano-banana-2.1",
+                            "api_type": "gemini",
+                            "request_timeout": 600,
+                            "description": "B",
+                        },
+                    ],
+                    "default_slot": "gpt",
+                    "enabled": True,
+                },
+            )
+        self.assertEqual(len(saved["slots"]), 2)
+        self.assertEqual(saved["provider_alias"], "OpenLux")
+        self.assertEqual(saved["model_name"], "gpt-image-2.6-sunburst")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -35,6 +36,10 @@ _DEFAULT_BACKGROUND = "auto"
 _DEFAULT_REQUEST_TIMEOUT = 600
 _IMAGE_TOOL_NAME = "generate_image"
 _IMAGE_API_TYPES = frozenset({"openai", "gemini"})
+_SLOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+_CACHED_IMAGE_SLOTS: list[dict[str, Any]] = []
+_CACHED_DEFAULT_SLOT: str | None = None
 
 _SIZE_OPTIONS = [
     "auto",
@@ -180,6 +185,83 @@ def _request_timeout_from_config(raw: Any) -> int:
         return _DEFAULT_REQUEST_TIMEOUT
 
 
+def normalize_slot_name(value: str) -> str:
+    name = value.strip().lower()
+    if not _SLOT_NAME_RE.fullmatch(name):
+        raise ValueError("槽位名称必须是 1~32 位小写字母、数字、下划线或连字符，且以字母或数字开头")
+    return name
+
+
+def _normalize_slots(
+    raw_slots: Any,
+    *,
+    fallback_provider: str | None = None,
+    fallback_model: str | None = None,
+    fallback_api_type: str = "openai",
+    fallback_timeout: int = _DEFAULT_REQUEST_TIMEOUT,
+) -> list[dict[str, Any]]:
+    slots: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if isinstance(raw_slots, list):
+        for item in raw_slots:
+            if not isinstance(item, dict):
+                continue
+            provider_alias = str(item.get("provider_alias") or "").strip()
+            model_name = str(item.get("model_name") or "").strip()
+            if not provider_alias or not model_name:
+                continue
+            raw_name = str(item.get("name") or "").strip().lower()
+            if not raw_name or not _SLOT_NAME_RE.fullmatch(raw_name):
+                continue
+            if raw_name in seen:
+                continue
+            seen.add(raw_name)
+            api_type = str(item.get("api_type") or "openai").strip()
+            if api_type not in _IMAGE_API_TYPES:
+                api_type = "openai"
+            try:
+                timeout = parse_request_timeout(item.get("request_timeout", fallback_timeout))
+            except ValueError:
+                timeout = fallback_timeout
+            slots.append(
+                {
+                    "name": raw_name,
+                    "provider_alias": provider_alias,
+                    "model_name": model_name,
+                    "api_type": api_type,
+                    "request_timeout": timeout,
+                    "description": str(item.get("description") or "").strip(),
+                }
+            )
+    if not slots and fallback_provider and fallback_model:
+        slots.append(
+            {
+                "name": "default",
+                "provider_alias": fallback_provider,
+                "model_name": fallback_model,
+                "api_type": fallback_api_type if fallback_api_type in _IMAGE_API_TYPES else "openai",
+                "request_timeout": fallback_timeout,
+                "description": "",
+            }
+        )
+    return slots
+
+
+def _pick_default_slot(slots: list[dict[str, Any]], requested: str | None) -> str | None:
+    if not slots:
+        return None
+    names = {s["name"] for s in slots}
+    if requested and requested in names:
+        return requested
+    return slots[0]["name"]
+
+
+def _sync_slot_cache(slots: list[dict[str, Any]], default_slot: str | None) -> None:
+    global _CACHED_IMAGE_SLOTS, _CACHED_DEFAULT_SLOT  # noqa: PLW0603
+    _CACHED_IMAGE_SLOTS = [dict(s) for s in slots]
+    _CACHED_DEFAULT_SLOT = default_slot
+
+
 def default_image_config() -> dict[str, Any]:
     return {
         "name": _IMAGE_TOOL_NAME,
@@ -190,33 +272,67 @@ def default_image_config() -> dict[str, Any]:
         "api_type": "openai",
         "send_as": "image_url",
         "request_timeout": _DEFAULT_REQUEST_TIMEOUT,
+        "default_slot": None,
+        "slots": [],
         "enabled": False,
     }
 
 
 def format_image_binding(config: dict[str, Any]) -> str:
-    alias = config.get("provider_alias")
-    model = config.get("model_name")
-    if not alias or not model:
-        return "图像生成: 未绑定模型"
-    api_type = config.get("api_type") or "openai"
-    type_str = f" ({api_type})" if api_type != "openai" else ""
-    enabled = "启用" if config.get("enabled") else "禁用"
-    timeout = config.get("request_timeout", _DEFAULT_REQUEST_TIMEOUT)
-    return (
-        f"图像生成: {alias} / {model}{type_str}\n"
-        f"  状态: {enabled}\n"
-        f"  超时: {timeout}s"
+    slots = _normalize_slots(
+        config.get("slots"),
+        fallback_provider=config.get("provider_alias"),
+        fallback_model=config.get("model_name"),
+        fallback_api_type=config.get("api_type") or "openai",
+        fallback_timeout=int(config.get("request_timeout") or _DEFAULT_REQUEST_TIMEOUT),
     )
+    if not slots:
+        return "图像生成: 未绑定模型"
+    default_slot = _pick_default_slot(slots, config.get("default_slot"))
+    enabled = "启用" if config.get("enabled") else "禁用"
+    if len(slots) == 1 and slots[0]["name"] == "default" and not slots[0]["description"]:
+        slot = slots[0]
+        type_str = f" ({slot['api_type']})" if slot["api_type"] != "openai" else ""
+        return (
+            f"图像生成: {slot['provider_alias']} / {slot['model_name']}{type_str}\n"
+            f"  状态: {enabled}\n"
+            f"  超时: {slot['request_timeout']}s"
+        )
+    lines = [f"图像生成（状态: {enabled}，共 {len(slots)} 个槽位）:"]
+    for slot in slots:
+        mark = " [默认]" if slot["name"] == default_slot else ""
+        lines.append(
+            f"  - {slot['name']}{mark}: {slot['provider_alias']} / {slot['model_name']} "
+            f"({slot['api_type']}, {slot['request_timeout']}s)"
+        )
+        if slot["description"]:
+            lines.append(f"    说明: {slot['description']}")
+    return "\n".join(lines)
 
 
 def _config_from_row(row: Any) -> dict[str, Any]:
     data = default_image_config()
     data.update(dict(row))
-    data["request_timeout"] = _request_timeout_from_config(data.pop("config", None))
-    data["provider_alias"] = data.get("provider_alias") or None
-    data["model_name"] = data.get("model_name") or None
-    data["api_type"] = data.get("api_type") or "openai"
+    raw_cfg = _normalize_config(data.pop("config", None))
+    timeout = _request_timeout_from_config(raw_cfg)
+    fallback_provider = data.get("provider_alias") or None
+    fallback_model = data.get("model_name") or None
+    fallback_api_type = data.get("api_type") or "openai"
+    slots = _normalize_slots(
+        raw_cfg.get("slots"),
+        fallback_provider=fallback_provider,
+        fallback_model=fallback_model,
+        fallback_api_type=fallback_api_type,
+        fallback_timeout=timeout,
+    )
+    default_slot = _pick_default_slot(slots, raw_cfg.get("default_slot"))
+    primary = next((s for s in slots if s["name"] == default_slot), None)
+    data["slots"] = slots
+    data["default_slot"] = default_slot
+    data["provider_alias"] = primary["provider_alias"] if primary else fallback_provider
+    data["model_name"] = primary["model_name"] if primary else fallback_model
+    data["api_type"] = primary["api_type"] if primary else fallback_api_type
+    data["request_timeout"] = primary["request_timeout"] if primary else timeout
     data["send_as"] = data.get("send_as") or "image_url"
     data["enabled"] = bool(data.get("enabled"))
     return data
@@ -245,16 +361,102 @@ async def load_image_config(pool: Any) -> dict[str, Any]:
     return _config_from_row(row)
 
 
+async def init_image_config(pool: Any) -> dict[str, Any]:
+    cfg = await load_image_config(pool)
+    _sync_slot_cache(cfg["slots"], cfg["default_slot"])
+    return cfg
+
+
+def validate_image_slots(raw_slots: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_slots, list):
+        raise ValueError("slots 必须是数组")
+    slots: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_slots:
+        if not isinstance(item, dict):
+            raise ValueError("slot 条目必须是对象")
+        name = normalize_slot_name(str(item.get("name") or ""))
+        if name in seen:
+            raise ValueError(f"槽位名 '{name}' 重复")
+        seen.add(name)
+        provider_alias = str(item.get("provider_alias") or "").strip()
+        model_name = str(item.get("model_name") or "").strip()
+        if not provider_alias or not model_name:
+            raise ValueError(f"槽位 '{name}' 必须指定供应商和模型名称")
+        api_type = str(item.get("api_type") or "openai").strip()
+        if api_type not in _IMAGE_API_TYPES:
+            raise ValueError(f"槽位 '{name}' 的 api_type 必须是 openai 或 gemini")
+        timeout = parse_request_timeout(item.get("request_timeout", _DEFAULT_REQUEST_TIMEOUT))
+        slots.append(
+            {
+                "name": name,
+                "provider_alias": provider_alias,
+                "model_name": model_name,
+                "api_type": api_type,
+                "request_timeout": timeout,
+                "description": str(item.get("description") or "").strip(),
+            }
+        )
+    return slots
+
+
 async def persist_image_config(pool: Any, config: dict[str, Any]) -> dict[str, Any]:
     current = await load_image_config(pool)
     merged = {**current, **config}
     description = str(merged.get("description") or _DEFAULT_DESCRIPTION)
-    provider_alias = merged.get("provider_alias") or None
-    model_name = merged.get("model_name") or None
-    api_type = merged.get("api_type") or "openai"
     send_as = merged.get("send_as") or "image_url"
-    request_timeout = _request_timeout_from_config({"request_timeout": merged.get("request_timeout")})
     enabled = bool(merged.get("enabled", False))
+
+    if "slots" in config:
+        slots = validate_image_slots(config["slots"])
+        default_slot = _pick_default_slot(slots, config.get("default_slot", current.get("default_slot")))
+    else:
+        slots = [dict(s) for s in current.get("slots") or ()]
+        default_slot = _pick_default_slot(slots, config.get("default_slot", current.get("default_slot")))
+        if "provider_alias" in config or "model_name" in config or "api_type" in config or "request_timeout" in config:
+            provider_alias = merged.get("provider_alias") or None
+            model_name = merged.get("model_name") or None
+            api_type = merged.get("api_type") or "openai"
+            timeout = _request_timeout_from_config({"request_timeout": merged.get("request_timeout")})
+            if not provider_alias or not model_name:
+                slots = []
+                default_slot = None
+            elif slots and default_slot:
+                for slot in slots:
+                    if slot["name"] == default_slot:
+                        slot["provider_alias"] = provider_alias
+                        slot["model_name"] = model_name
+                        slot["api_type"] = api_type
+                        slot["request_timeout"] = timeout
+                        break
+            else:
+                slots = [
+                    {
+                        "name": "default",
+                        "provider_alias": provider_alias,
+                        "model_name": model_name,
+                        "api_type": api_type,
+                        "request_timeout": timeout,
+                        "description": "",
+                    }
+                ]
+                default_slot = "default"
+
+    primary = next((s for s in slots if s["name"] == default_slot), None)
+    provider_alias = primary["provider_alias"] if primary else None
+    model_name = primary["model_name"] if primary else None
+    api_type = primary["api_type"] if primary else "openai"
+    request_timeout = (
+        primary["request_timeout"]
+        if primary
+        else _request_timeout_from_config({"request_timeout": merged.get("request_timeout")})
+    )
+    config_payload = {
+        "request_timeout": request_timeout,
+        "default_slot": default_slot,
+        "slots": slots,
+    }
+
     await pool.execute(
         """
         INSERT INTO custom_tools (
@@ -276,7 +478,7 @@ async def persist_image_config(pool: Any, config: dict[str, Any]) -> dict[str, A
         model_name,
         api_type,
         send_as,
-        json.dumps({"request_timeout": request_timeout}, ensure_ascii=False),
+        json.dumps(config_payload, ensure_ascii=False),
         enabled,
     )
     saved = {
@@ -287,13 +489,16 @@ async def persist_image_config(pool: Any, config: dict[str, Any]) -> dict[str, A
         "api_type": api_type,
         "send_as": send_as,
         "request_timeout": request_timeout,
+        "default_slot": default_slot,
+        "slots": slots,
         "enabled": enabled,
     }
+    _sync_slot_cache(slots, default_slot)
     _after_image_config_change(enabled)
     return saved
 
 
-async def bind_image_model(pool: Any, alias: str, model: str, *, api_type: str = "openai") -> str:
+async def _validate_provider_for_image(pool: Any, alias: str, api_type: str) -> str | None:
     if api_type not in _IMAGE_API_TYPES:
         return "type 必须是 openai / gemini"
     row = await pool.fetchrow(
@@ -304,6 +509,13 @@ async def bind_image_model(pool: Any, alias: str, model: str, *, api_type: str =
         return f"provider '{alias}' 不存在"
     if not resolve_base_url(row["base_urls"], api_type):
         return f"provider '{alias}' 未配置 {api_type} Base URL"
+    return None
+
+
+async def bind_image_model(pool: Any, alias: str, model: str, *, api_type: str = "openai") -> str:
+    err = await _validate_provider_for_image(pool, alias, api_type)
+    if err:
+        return err
     await persist_image_config(
         pool,
         {
@@ -317,15 +529,111 @@ async def bind_image_model(pool: Any, alias: str, model: str, *, api_type: str =
     return f"已绑定图像生成到 {alias} / {model}{suffix}"
 
 
+async def add_image_slot(
+    pool: Any,
+    slot_name: str,
+    alias: str,
+    model: str,
+    *,
+    api_type: str = "openai",
+    description: str = "",
+    request_timeout: int | None = None,
+) -> str:
+    try:
+        name = normalize_slot_name(slot_name)
+    except ValueError as exc:
+        return str(exc)
+    err = await _validate_provider_for_image(pool, alias, api_type)
+    if err:
+        return err
+    current = await load_image_config(pool)
+    timeout = parse_request_timeout(
+        request_timeout if request_timeout is not None else current.get("request_timeout", _DEFAULT_REQUEST_TIMEOUT)
+    )
+    slots = [dict(s) for s in current.get("slots") or ()]
+    updated = False
+    for slot in slots:
+        if slot["name"] == name:
+            slot.update(
+                provider_alias=alias,
+                model_name=model,
+                api_type=api_type,
+                request_timeout=timeout,
+                description=description.strip() if description.strip() else slot.get("description", ""),
+            )
+            updated = True
+            break
+    if not updated:
+        slots.append(
+            {
+                "name": name,
+                "provider_alias": alias,
+                "model_name": model,
+                "api_type": api_type,
+                "request_timeout": timeout,
+                "description": description.strip(),
+            }
+        )
+    default_slot = current.get("default_slot") or name
+    await persist_image_config(pool, {"slots": slots, "default_slot": default_slot, "enabled": True})
+    action = "更新" if updated else "添加"
+    return f"已{action}生图槽位 '{name}': {alias} / {model} ({api_type})"
+
+
+async def remove_image_slot(pool: Any, slot_name: str) -> str:
+    name = slot_name.strip().lower()
+    current = await load_image_config(pool)
+    slots = [dict(s) for s in current.get("slots") or ()]
+    remaining = [s for s in slots if s["name"] != name]
+    if len(remaining) == len(slots):
+        return f"生图槽位 '{name}' 不存在"
+    default_slot = current.get("default_slot")
+    if default_slot == name:
+        default_slot = remaining[0]["name"] if remaining else None
+    await persist_image_config(
+        pool,
+        {"slots": remaining, "default_slot": default_slot, "enabled": bool(remaining) and current.get("enabled", True)},
+    )
+    return f"已删除生图槽位 '{name}'"
+
+
+async def set_default_image_slot(pool: Any, slot_name: str) -> str:
+    name = slot_name.strip().lower()
+    current = await load_image_config(pool)
+    slots = [dict(s) for s in current.get("slots") or ()]
+    if not any(s["name"] == name for s in slots):
+        return f"生图槽位 '{name}' 不存在"
+    await persist_image_config(pool, {"slots": slots, "default_slot": name, "enabled": current.get("enabled", True)})
+    return f"已将默认生图槽位设为 '{name}'"
+
+
+async def set_image_slot_description(pool: Any, slot_name: str, description: str) -> str:
+    name = slot_name.strip().lower()
+    current = await load_image_config(pool)
+    slots = [dict(s) for s in current.get("slots") or ()]
+    found = False
+    for slot in slots:
+        if slot["name"] == name:
+            slot["description"] = description.strip()
+            found = True
+            break
+    if not found:
+        return f"生图槽位 '{name}' 不存在"
+    await persist_image_config(pool, {"slots": slots, "default_slot": current.get("default_slot")})
+    return f"已更新生图槽位 '{name}' 的能力说明"
+
+
 async def unbind_image_model(pool: Any) -> str:
     current = await load_image_config(pool)
-    if not current.get("provider_alias") and not current.get("model_name"):
+    if not current.get("slots") and not current.get("provider_alias") and not current.get("model_name"):
         if current.get("enabled"):
             await persist_image_config(pool, {"enabled": False})
         return "图像生成未绑定模型"
     await persist_image_config(
         pool,
         {
+            "slots": [],
+            "default_slot": None,
             "provider_alias": None,
             "model_name": None,
             "enabled": False,
@@ -336,7 +644,11 @@ async def unbind_image_model(pool: Any) -> str:
 
 async def set_image_timeout(pool: Any, seconds: int) -> str:
     timeout = parse_request_timeout(seconds)
-    await persist_image_config(pool, {"request_timeout": timeout})
+    current = await load_image_config(pool)
+    slots = [dict(s) for s in current.get("slots") or ()]
+    for slot in slots:
+        slot["request_timeout"] = timeout
+    await persist_image_config(pool, {"slots": slots, "request_timeout": timeout})
     return f"图像生成 timeout 已更新: {timeout}s"
 
 
@@ -503,7 +815,22 @@ class ImageGenerationTool(Tool):
 
     @property
     def parameters(self) -> dict[str, Any]:
-        return _DEFAULT_PARAMETERS
+        props = dict(_DEFAULT_PARAMETERS["properties"])
+        if len(_CACHED_IMAGE_SLOTS) >= 2:
+            lines = [f"选择绘图模型槽位（默认 {_CACHED_DEFAULT_SLOT or _CACHED_IMAGE_SLOTS[0]['name']}）："]
+            for s in _CACHED_IMAGE_SLOTS:
+                desc = f" — {s['description']}" if s.get("description") else ""
+                lines.append(f"- {s['name']} ({s['model_name']}){desc}")
+            props["slot"] = {
+                "type": "string",
+                "enum": [s["name"] for s in _CACHED_IMAGE_SLOTS],
+                "description": "\n".join(lines),
+            }
+        return {
+            "type": "object",
+            "properties": props,
+            "required": list(_DEFAULT_PARAMETERS["required"]),
+        }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
         pool = context["pool"]
@@ -514,6 +841,7 @@ class ImageGenerationTool(Tool):
         quality = params.get("quality") or _DEFAULT_QUALITY
         background = params.get("background") or _DEFAULT_BACKGROUND
         deliver = bool(params.get("deliver", True))
+        requested_slot = str(params.get("slot") or "").strip().lower() or None
         raw_refs = params.get("reference_file_ids") or []
         reference_file_ids = [int(fid) for fid in raw_refs]
         raw_mask = params.get("mask_file_id")
@@ -526,22 +854,22 @@ class ImageGenerationTool(Tool):
         if mask_file_id is not None and not reference_file_ids:
             return {"error": "使用 mask_file_id 局部改图时，必须至少提供一张底图（reference_file_ids）"}
 
-        row = await pool.fetchrow(
-            """
-            SELECT provider_alias, model_name, api_type, send_as, config
-            FROM custom_tools
-            WHERE name = $1
-            """,
-            _IMAGE_TOOL_NAME,
-        )
-        if not row or not row["provider_alias"] or not row["model_name"]:
+        img_cfg = await load_image_config(pool)
+        slots: list[dict[str, Any]] = img_cfg.get("slots") or []
+        if not slots:
             logger.warning("generate_image called but tool is not configured")
             return {"error": "图像生成工具未配置供应商和模型"}
 
-        provider_alias = row["provider_alias"]
-        model_name = row["model_name"]
-        api_type = row["api_type"] or "openai"
-        request_timeout = _request_timeout_from_config(row.get("config"))
+        slot_name = requested_slot or img_cfg.get("default_slot") or slots[0]["name"]
+        target_slot = next((s for s in slots if s["name"] == slot_name), None)
+        if target_slot is None:
+            available = ", ".join(s["name"] for s in slots)
+            return {"error": f"未知绘图槽位 '{slot_name}'，可用槽位: {available}"}
+
+        provider_alias = target_slot["provider_alias"]
+        model_name = target_slot["model_name"]
+        api_type = target_slot["api_type"] or "openai"
+        request_timeout = int(target_slot.get("request_timeout") or _DEFAULT_REQUEST_TIMEOUT)
 
         if api_type == "gemini" and _is_imagen_model(model_name) and (reference_file_ids or mask_file_id is not None):
             return {
@@ -593,6 +921,7 @@ class ImageGenerationTool(Tool):
         raw_conversation_id = context.get("conversation_id")
         conversation_id = int(raw_conversation_id) if isinstance(raw_conversation_id, int) else None
         task_params = {
+            "slot": target_slot["name"],
             "size": size,
             "aspect_ratio": aspect_ratio,
             "format": fmt,
@@ -651,6 +980,8 @@ class ImageGenerationTool(Tool):
         return {
             "status": "generating",
             "task_id": task_id,
+            "slot": target_slot["name"],
+            "model": model_name,
             "prompt": prompt,
             "reference_file_ids": reference_file_ids,
             "mask_file_id": mask_file_id,

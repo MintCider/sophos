@@ -285,9 +285,13 @@ async def handle_llm_command(
 
     elif sub == "image":
         from sophos.tools.image_gen import (
+            add_image_slot,
             bind_image_model,
             format_image_binding,
             load_image_config,
+            remove_image_slot,
+            set_default_image_slot,
+            set_image_slot_description,
             set_image_timeout,
             unbind_image_model,
         )
@@ -306,6 +310,39 @@ async def handle_llm_command(
                     alias,
                     model,
                     api_type=api_type,
+                )
+        elif image_sub == "add":
+            if len(parts) < 5 or "/" not in parts[4]:
+                reply = "用法: .llm image add <slot> <alias>/<model> [--type openai|gemini]"
+            else:
+                slot_name = parts[3]
+                alias, _, model = parts[4].partition("/")
+                api_type = _extract_type_flag(parts[5:])
+                reply = await add_image_slot(
+                    provider_mgr._pool,
+                    slot_name,
+                    alias,
+                    model,
+                    api_type=api_type,
+                )
+        elif image_sub == "remove":
+            if len(parts) < 4:
+                reply = "用法: .llm image remove <slot>"
+            else:
+                reply = await remove_image_slot(provider_mgr._pool, parts[3])
+        elif image_sub == "default":
+            if len(parts) < 4:
+                reply = "用法: .llm image default <slot>"
+            else:
+                reply = await set_default_image_slot(provider_mgr._pool, parts[3])
+        elif image_sub == "desc":
+            if len(parts) < 5:
+                reply = "用法: .llm image desc <slot> <能力差异说明>"
+            else:
+                reply = await set_image_slot_description(
+                    provider_mgr._pool,
+                    parts[3],
+                    " ".join(parts[4:]),
                 )
         elif image_sub == "off":
             reply = await unbind_image_model(provider_mgr._pool)
@@ -326,10 +363,14 @@ async def handle_llm_command(
         else:
             reply = (
                 "用法:\n"
-                "  .llm image              — 当前图像生成绑定\n"
-                "  .llm image switch <alias>/<model> [--type openai|gemini]\n"
+                "  .llm image                                      — 查看所有生图槽位\n"
+                "  .llm image switch <alias>/<model> [--type ...]  — 替换默认槽位\n"
+                "  .llm image add <slot> <alias>/<model> [--type ...] — 添加/更新命名槽位\n"
+                "  .llm image remove <slot>                        — 删除槽位\n"
+                "  .llm image default <slot>                       — 设置默认槽位\n"
+                "  .llm image desc <slot> <说明>                   — 设置槽位能力描述\n"
                 "  .llm image timeout [秒]\n"
-                "  .llm image off          — 解除绑定"
+                "  .llm image off                                  — 清空并禁用"
             )
 
     elif sub == "extra_body":

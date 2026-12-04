@@ -541,7 +541,15 @@ class ProviderManager:
         image_bound = await self._pool.fetchval(
             """
             SELECT 1 FROM custom_tools
-            WHERE name = 'generate_image' AND provider_alias = $1 AND model_name IS NOT NULL
+            WHERE name = 'generate_image'
+              AND (
+                  (provider_alias = $1 AND model_name IS NOT NULL)
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(COALESCE(config->'slots', '[]'::jsonb)) AS s
+                      WHERE s->>'provider_alias' = $1
+                  )
+              )
             """,
             alias,
         )
@@ -590,19 +598,44 @@ class ProviderManager:
             )
         image_row = await self._pool.fetchrow(
             """
-            SELECT provider_alias, model_name, api_type
+            SELECT provider_alias, model_name, api_type, config
             FROM custom_tools
             WHERE name = 'generate_image'
             """,
         )
-        if image_row and image_row["provider_alias"] and image_row["model_name"]:
-            active_by_alias.setdefault(image_row["provider_alias"], []).append(
-                {
-                    "key": "image",
-                    "model": image_row["model_name"],
-                    "api_type": image_row.get("api_type", "openai") or "openai",
-                }
-            )
+        if image_row:
+            raw_img_cfg = image_row.get("config")
+            if isinstance(raw_img_cfg, str):
+                try:
+                    raw_img_cfg = json.loads(raw_img_cfg)
+                except json.JSONDecodeError:
+                    raw_img_cfg = {}
+            img_slots = raw_img_cfg.get("slots") if isinstance(raw_img_cfg, dict) else None
+            if isinstance(img_slots, list) and img_slots:
+                for slot in img_slots:
+                    if not isinstance(slot, dict):
+                        continue
+                    s_alias = slot.get("provider_alias")
+                    s_model = slot.get("model_name")
+                    if not s_alias or not s_model:
+                        continue
+                    s_name = slot.get("name") or "default"
+                    slot_key = "image" if len(img_slots) == 1 and s_name == "default" else f"image:{s_name}"
+                    active_by_alias.setdefault(s_alias, []).append(
+                        {
+                            "key": slot_key,
+                            "model": s_model,
+                            "api_type": slot.get("api_type") or "openai",
+                        }
+                    )
+            elif image_row["provider_alias"] and image_row["model_name"]:
+                active_by_alias.setdefault(image_row["provider_alias"], []).append(
+                    {
+                        "key": "image",
+                        "model": image_row["model_name"],
+                        "api_type": image_row.get("api_type", "openai") or "openai",
+                    }
+                )
 
         result = []
         for r in rows:

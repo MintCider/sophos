@@ -28,7 +28,7 @@ from sophos.onebot_api import OneBotAPI
 from sophos.pipeline import INGEST_STAGES, RESPONSE_STAGES, Pipeline, PipelineContext, _get_registry
 from sophos.platform import PlatformAdapter
 from sophos.platform_store import PlatformStore
-from sophos.tools.image_gen import fail_interrupted_image_generations
+from sophos.tools.image_gen import fail_interrupted_image_generations, init_image_config
 
 logger = logging.getLogger("sophos")
 
@@ -180,6 +180,7 @@ async def start() -> None:
     await prompts.init(pool)
     await permission.init(pool)
     await search_providers.init(pool)
+    await init_image_config(pool)
 
     # 初始化 LLM provider 管理器
     provider_mgr = ProviderManager(pool)
