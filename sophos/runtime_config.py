@@ -72,6 +72,7 @@ _DEFAULTS: dict[str, Any] = {
     "sandbox_max_queue_size": 3,
     "sandbox_max_total_bytes": 5 * 1024 * 1024 * 1024,  # 5GiB
     "sandbox_idle_stop_seconds": 600,
+    "executor_max_tokens": 16384,
 }
 
 _cache: dict[str, Any] = {}

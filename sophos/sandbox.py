@@ -738,22 +738,52 @@ class ExecutorService:
 
         try:
             provider = self._provider_mgr.get_executor_provider()
+            max_tokens = int(runtime_config.get("executor_max_tokens", 16384))
             finished = False
             for round_idx in range(1, quota.max_rounds + 1):
                 rounds_used = round_idx
-                with observability.scope(conversation_id=conv_id):
-                    response = await observability.chat(
-                        provider,
-                        messages,
-                        slot="executor",
-                        tools=_EXECUTOR_TOOL_SCHEMAS,
-                    )
-                msg = response["message"]
-                tool_calls = msg.get("tool_calls") or []
+                msg: dict[str, Any] = {}
+                tool_calls: list[Any] = []
+                finish_reason = ""
+                truncated_or_empty = False
+                for attempt in range(2):
+                    with observability.scope(conversation_id=conv_id):
+                        response = await observability.chat(
+                            provider,
+                            messages,
+                            slot="executor",
+                            tools=_EXECUTOR_TOOL_SCHEMAS,
+                            max_tokens=max_tokens,
+                        )
+                    msg = response["message"]
+                    tool_calls = msg.get("tool_calls") or []
+                    finish_reason = str(response.get("finish_reason") or "")
+                    content = str(msg.get("content") or "").strip()
+                    truncated_or_empty = not tool_calls and (finish_reason == "length" or not content)
+                    if not truncated_or_empty:
+                        break
+                    if attempt == 0:
+                        logger.warning(
+                            "Executor task %s round %d returned %s without tool_calls; retrying once",
+                            task_id,
+                            round_idx,
+                            finish_reason or "empty",
+                        )
+
+                if truncated_or_empty:
+                    final_status = "failed"
+                    if finish_reason == "length":
+                        final_error = f"Executor 输出达到 max_tokens 上限 ({max_tokens}) 被截断，未完成任务"
+                    else:
+                        final_error = "Executor 返回空响应且未调用工具，未完成任务"
+                    final_brief = final_error
+                    finished = True
+                    break
+
                 messages.append(msg)
 
                 if not tool_calls:
-                    final_brief = (msg.get("content") or "").strip() or "任务执行完成"
+                    final_brief = str(msg.get("content") or "").strip()
                     finished = True
                     break
 
@@ -761,9 +791,14 @@ class ExecutorService:
                     fn = tc.get("function") or {}
                     tname = str(fn.get("name") or "")
                     raw_args = fn.get("arguments")
+                    parse_error = False
                     try:
                         params = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        if not isinstance(params, dict):
+                            parse_error = True
+                            params = {}
                     except json.JSONDecodeError:
+                        parse_error = True
                         params = {}
 
                     t_start = time.monotonic()
@@ -772,21 +807,29 @@ class ExecutorService:
                         conv_id,
                         {"status": "running", "task_id": task_id, "activity": f"第 {round_idx} 轮 · {tname}"},
                     )
-                    try:
-                        result = await self._run_executor_tool(
-                            tname,
-                            params,
-                            conv_id=conv_id,
-                            quota=quota,
-                            network_mode=network_mode,
-                            max_disk_bytes=max_disk_bytes,
-                            artifacts=artifacts,
-                            changes_set=changes_set,
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        result = {"error": str(exc)}
+                    if parse_error:
+                        result: dict[str, Any] = {
+                            "error": (
+                                f"工具参数 JSON 不完整（finish_reason={finish_reason or 'unknown'}，"
+                                f"可能因输出达到 max_tokens={max_tokens} 被截断），请精简或分段写入"
+                            )
+                        }
+                    else:
+                        try:
+                            result = await self._run_executor_tool(
+                                tname,
+                                params,
+                                conv_id=conv_id,
+                                quota=quota,
+                                network_mode=network_mode,
+                                max_disk_bytes=max_disk_bytes,
+                                artifacts=artifacts,
+                                changes_set=changes_set,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            result = {"error": str(exc)}
 
                     dur_ms = int((time.monotonic() - t_start) * 1000)
                     exec_log.append(

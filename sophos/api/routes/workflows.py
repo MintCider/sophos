@@ -43,6 +43,9 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
         {"key": "trigger_bucket_capacity", "label": "回复令牌桶容量", "type": "int", "min": 1, "max": 100},
         {"key": "trigger_bucket_refill", "label": "令牌恢复间隔（秒）", "type": "float", "min": 0.1, "max": 3600},
     ],
+    "executor": [
+        {"key": "executor_max_tokens", "label": "最大输出 token", "type": "int", "min": 1024, "max": 65536},
+    ],
     "run": [
         {"key": "llm_max_tool_rounds", "label": "默认每节点工具轮数", "type": "int", "min": 1, "max": 200},
         {"key": "max_context_messages", "label": "上下文消息条数", "type": "int", "min": 1, "max": 500},

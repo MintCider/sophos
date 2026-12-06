@@ -478,6 +478,87 @@ class TestSandboxToolExecutionGuards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_cancel["status"], "cancelled")
             executor.cancel_task.assert_awaited_once_with("t1", conversation_id=10)
 
+    async def test_executor_truncation_retries_once_then_reports_failure(self) -> None:
+        tasks_db: dict[str, dict[str, Any]] = {}
+        pool = MagicMock()
+
+        async def _fetchrow(sql: str, *args: Any):
+            q = " ".join(sql.split())
+            if "INSERT INTO sandbox_workspaces" in q:
+                return {"conversation_id": args[0], "network_mode": "egress", "pinned": False}
+            if "SELECT * FROM sandbox_tasks WHERE task_id = $1" in q:
+                return tasks_db.get(args[0])
+            return None
+
+        async def _execute(sql: str, *args: Any):
+            q = " ".join(sql.split())
+            if "INSERT INTO sandbox_tasks" in q:
+                tasks_db[args[0]] = {
+                    "task_id": args[0],
+                    "conversation_id": args[1],
+                    "requested_by_user_id": args[2],
+                    "reply_to_message_id": args[3],
+                    "is_master": args[4],
+                    "status": "queued",
+                    "goal": args[5],
+                    "instructions": args[6],
+                    "input_file_ids": list(args[7]),
+                    "wakeup_depth": args[8],
+                    "brief": None,
+                    "error": None,
+                }
+            elif "SET status = 'running'" in q:
+                tasks_db[args[0]]["status"] = "running"
+            elif "UPDATE sandbox_tasks SET status = $2, brief = $3" in q:
+                tasks_db[args[0]]["status"] = args[1]
+                tasks_db[args[0]]["brief"] = args[2]
+                tasks_db[args[0]]["error"] = args[6]
+            return "OK"
+
+        pool.fetchrow = AsyncMock(side_effect=_fetchrow)
+        pool.execute = AsyncMock(side_effect=_execute)
+
+        seen_calls: list[tuple[int, int | None]] = []
+
+        async def _always_truncated(_provider: Any, messages: list[dict[str, Any]], **kwargs: Any):
+            seen_calls.append((len(messages), kwargs.get("max_tokens")))
+            return {"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}
+
+        client = MagicMock()
+        client.is_configured = MagicMock(return_value=True)
+        client.close = AsyncMock()
+        provider_mgr = MagicMock()
+        provider_mgr.get_executor_provider = MagicMock(return_value=MagicMock())
+        wakeups: list[WakeupEvent] = []
+        wakeup = MagicMock()
+        wakeup.enqueue = AsyncMock(side_effect=lambda ev: wakeups.append(ev) or len(wakeups))
+
+        svc = ExecutorService(
+            pool=pool,
+            file_store=MagicMock(),
+            provider_mgr=provider_mgr,
+            sandbox_client=client,
+            wakeup_service=wakeup,
+        )
+        with (
+            patch("sophos.sandbox.permission.is_master", return_value=True),
+            patch("sophos.sandbox.observability.chat", new=_always_truncated),
+        ):
+            res = await svc.dispatch_task(conversation_id=30, requested_by_user_id=1, goal="draw")
+            for _ in range(40):
+                if tasks_db[res["task_id"]]["status"] == "failed":
+                    break
+                await asyncio.sleep(0.05)
+
+            # Retried exactly once with identical message list (no manual prompt nudge) and 16384 max_tokens
+            self.assertEqual(seen_calls, [(2, 16384), (2, 16384)])
+            self.assertEqual(tasks_db[res["task_id"]]["status"], "failed")
+            self.assertIn("max_tokens", tasks_db[res["task_id"]]["error"])
+            self.assertEqual(len(wakeups), 1)
+            self.assertEqual(wakeups[0].payload["status"], "failed")
+            self.assertIn("max_tokens", wakeups[0].payload["error"])
+        await svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()
