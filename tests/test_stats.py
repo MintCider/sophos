@@ -104,15 +104,15 @@ class TriggerTelemetryTests(unittest.IsolatedAsyncioTestCase):
             conversation_id=42, self_user_id=7, state={}, store=object(),
             provider_mgr=SimpleNamespace(get_trigger_provider=lambda: provider, get_embedding_provider=lambda: None),
         )
-        tc = SimpleNamespace(latest_id=12, query="test", text="user: test")
+        tc = SimpleNamespace(latest_id=12, query="test", history_text="", pending_text="user: test", pending_user_ids=(1,))
         with patch("sophos.trigger_context.load_rows", AsyncMock(return_value=[])), \
              patch("sophos.trigger_context.build_trigger_context", return_value=tc), \
-             patch("sophos.trigger_context.persona_values", AsyncMock(return_value={})), \
+             patch("sophos.trigger_context.static_persona_values", AsyncMock(return_value={})), \
              patch("sophos.prompts.render", return_value=SimpleNamespace(text="")), \
              patch("sophos.prompts.get", return_value="rules"), \
              patch.object(observability, "trigger_event", AsyncMock(return_value=6)), \
              patch.object(observability, "update_trigger", AsyncMock()) as update:
-            self.assertEqual(await engine._evaluate(ctx, ("conversation", 42), since_id=0), "irrelevant")
+            self.assertEqual(await engine._evaluate(ctx, ("conversation", 42), since_id=0), (False, 6))
         self.assertEqual(update.await_args.kwargs["status"], "invalid")
         self.assertEqual(update.await_args.kwargs["raw_result"], "not a decision")
 

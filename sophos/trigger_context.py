@@ -32,10 +32,18 @@ _EMPTY = "（暂无）"
 
 @dataclass(frozen=True)
 class TriggerContext:
-    text: str
+    history_text: str
+    pending_text: str
     latest_id: int  # 本次可见的最大消息 id
     pending_ids: list[int]  # 待判断的新消息（不含 bot 自己的）
+    pending_user_ids: tuple[int, ...]  # 待判断消息的发送者集合（去重保序）
     query: str  # 待判断消息的文本，用于检索记忆
+
+    @property
+    def text(self) -> str:
+        if self.history_text and self.pending_text:
+            return f"{self.history_text}\n{self.pending_text}"
+        return self.pending_text or self.history_text
 
 
 def bot_name() -> str:
@@ -81,7 +89,7 @@ def render_line(row: dict[str, Any], self_user_id: int) -> str:
 
 async def load_rows(store: MessageStore, conversation_id: int) -> list[dict[str, Any]]:
     limit = int(runtime_config.get("trigger_eval_context_limit", 20))
-    high_limit = max(limit, round(limit * 2.5))
+    high_limit = max(limit, round(limit * 3.5))
     return await store.get_recent(
         conversation_id=conversation_id,
         limit=limit,
@@ -107,10 +115,16 @@ def build_trigger_context(
     pending = pending_rows(rows, since_id=since_id, self_user_id=self_user_id)
     if not pending:
         return None
+    first_pending_id = int(pending[0]["id"])
+    history_rows = [r for r in rows if int(r["id"]) < first_pending_id]
+    pending_block_rows = [r for r in rows if int(r["id"]) >= first_pending_id]
+    pending_users = tuple(dict.fromkeys(int(r["user_id"]) for r in pending if r.get("user_id") is not None))
     return TriggerContext(
-        text="\n".join(render_line(r, self_user_id) for r in rows),
+        history_text="\n".join(render_line(r, self_user_id) for r in history_rows),
+        pending_text="\n".join(render_line(r, self_user_id) for r in pending_block_rows),
         latest_id=max(int(r["id"]) for r in rows),
         pending_ids=[int(r["id"]) for r in pending],
+        pending_user_ids=pending_users,
         query="\n".join(r.get("plain_text") or "" for r in pending),
     )
 

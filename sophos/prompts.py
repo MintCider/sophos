@@ -134,21 +134,25 @@ _DEFAULT_TRIGGER_PERSONA = """\
 {{profile_context}}"""
 
 _DEFAULT_TRIGGER_EVAL_FORMAT = """\
-当待判断的新消息明确满足以下任一条件时算 relevant：
-1. 直接提到你的名字或称呼
-2. 明确在回应你之前说的话（话题连贯且有指向性）
-3. 你在人设中被要求关注的话题
-不确定时一律选 irrelevant。
-如果 relevant，再判断这条消息是否完整（句子明显不完整或用户只说了半句 → more；问句、短句、完整表达 → done）。
-只回复以下三个词之一：irrelevant / relevant_done / relevant_more"""
+请仅针对 [待评估新消息] 客观打分，不要决定是否回复。只输出一行合法 JSON，不要 markdown 代码块或多余文字：
+{"r":"15字内简要判断","d":0-3,"i":0-3,"v":0-2}
 
-_DEFAULT_TRIGGER_WAITING_FORMAT = """\
-之前的消息被判定为与你有关，但对方还没说完，现在又有新消息到达，请重新判断：
-- 如果待判断的新消息其实与你无关 → irrelevant
-- 如果与你有关且已经是完整的表达 → relevant_done
-- 如果与你有关但明显还没说完 → relevant_more
-不确定时选 irrelevant。
-只回复以下三个词之一：irrelevant / relevant_done / relevant_more"""
+字段标准：
+- r：15字内简述当前局面（谁在干嘛、是否面向你）
+- d（指向性，0~3）：
+  0 = 完全没在和你说话（自言自语、发动态或群友互聊）
+  1 = 只是延续刚才聊过的同个话题，但并未面向你（例如一个人自顾自碎碎念或晒图播报）
+  2 = 明确在回应你之前说的话（接你的梗、回复你的消息或回答你）
+  3 = 明确呼叫你、提到你的名字/称呼，或直接向你提问/求助
+- i（兴趣度，0~3）：
+  0 = 你在人设中明确排斥或完全不感兴趣的话题
+  1 = 普通群聊日常，无特别偏好
+  2 = 命中你感兴趣的话题领域
+  3 = 核心喜好、强梗点或与你/重要的人直接相关
+- v（插话价值，0~2）：
+  0 = 话题已收尾、纯感叹/表情包/流水账，插话显得多余
+  1 = 普通陈述，不接也完全自然
+  2 = 抛出明确问题、求助、强烈情绪或很有趣的槽点"""
 
 TRIGGER_VARIABLES: dict[str, str] = {
     "nickname": RUNTIME_VARIABLES["nickname"],
@@ -234,16 +238,8 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         key="trigger.eval_format",
         title="触发评估格式",
         group="trigger",
-        description="常规评估的输出格式约束，解析逻辑依赖其中的三个结果词。",
+        description="多维评分的输出格式与刻度定义，解析逻辑依赖 JSON 字段 d / i / v。",
         default=_DEFAULT_TRIGGER_EVAL_FORMAT,
-        locked=True,
-    ),
-    PromptSpec(
-        key="trigger.waiting_format",
-        title="等待续写评估格式",
-        group="trigger",
-        description="对方未说完时重新评估的输出格式约束。",
-        default=_DEFAULT_TRIGGER_WAITING_FORMAT,
         locked=True,
     ),
     PromptSpec(

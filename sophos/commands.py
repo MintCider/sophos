@@ -438,8 +438,11 @@ async def handle_trigger_command(
         else:
             llm_line = "  LLM 触发: 未配置"
         delay = runtime_config.get("trigger_delay")
+        debounce = runtime_config.get("trigger_debounce_seconds")
+        debounce_max = runtime_config.get("trigger_debounce_max_wait")
+        half_life = runtime_config.get("trigger_fatigue_half_life")
+        proactive_scale = runtime_config.get("trigger_proactive_scale")
         qps = runtime_config.get("trigger_qps")
-        wait_timeout = runtime_config.get("trigger_wait_timeout")
         bucket_cap = runtime_config.get("trigger_bucket_capacity")
         bucket_refill = runtime_config.get("trigger_bucket_refill")
         reply = (
@@ -447,8 +450,8 @@ async def handle_trigger_command(
             f"  基础概率: {cfg.base_rate}\n"
             f"  @必回: {'开' if cfg.at_always else '关'}\n"
             f"  关键词 ({len(cfg.keywords)}):\n" + ("\n".join(kw_lines) if kw_lines else "    (无)") + f"\n{llm_line}\n"
-            f"  延迟: {delay}s | QPS: {qps} | 等待超时: {wait_timeout}s\n"
-            f"  配额桶: {bucket_cap}/{bucket_refill}s"
+            f"  延迟: {delay}s | 聚合窗口: {debounce}s (最长 {debounce_max}s) | QPS: {qps}\n"
+            f"  疲劳半衰期: {half_life}s | 主动倍率: {proactive_scale}x | 配额桶: {bucket_cap}/{bucket_refill}s"
         )
 
     elif sub == "rate":
@@ -889,8 +892,11 @@ _VALIDATORS: dict[str, tuple[Any, str]] = {
     "forward_max_depth": (lambda v: v >= 1, "必须 >= 1"),
     "reply_max_length": (lambda v: v > 0, "必须 > 0"),
     "trigger_delay": (lambda v: 0 <= v <= 30, "范围 0~30"),
+    "trigger_debounce_seconds": (lambda v: 0 <= v <= 30, "范围 0~30"),
+    "trigger_debounce_max_wait": (lambda v: 1 <= v <= 60, "范围 1~60"),
+    "trigger_fatigue_half_life": (lambda v: 10 <= v <= 3600, "范围 10~3600"),
+    "trigger_proactive_scale": (lambda v: 0 <= v <= 3, "范围 0~3"),
     "trigger_qps": (lambda v: 0.01 <= v <= 10, "范围 0.01~10"),
-    "trigger_wait_timeout": (lambda v: 5 <= v <= 300, "范围 5~300"),
     "trigger_eval_context_limit": (lambda v: v > 0, "必须 > 0"),
     "trigger_eval_max_tokens": (lambda v: v > 0, "必须 > 0"),
     "trigger_eval_temperature": (lambda v: 0 <= v <= 2, "范围 0~2"),

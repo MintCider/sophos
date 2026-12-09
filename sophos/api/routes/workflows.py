@@ -31,14 +31,17 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
     ],
     "trigger": [
         {"key": "random_trigger_percent", "label": "随机触发概率（%）", "type": "float", "min": 0, "max": 100},
+        {"key": "trigger_proactive_scale", "label": "主动插话倍率", "type": "float", "min": 0, "max": 3},
+        {"key": "trigger_fatigue_half_life", "label": "发言疲劳半衰期（秒）", "type": "float", "min": 10, "max": 3600},
+        {"key": "trigger_debounce_seconds", "label": "聚合静默窗口（秒）", "type": "float", "min": 0, "max": 30},
+        {"key": "trigger_debounce_max_wait", "label": "聚合最长等待（秒）", "type": "float", "min": 1, "max": 60},
         {"key": "trigger_eval_max_tokens", "label": "最大输出 token", "type": "int", "min": 16, "max": 16384},
         {"key": "trigger_eval_temperature", "label": "温度", "type": "float", "min": 0, "max": 2},
         {"key": "trigger_eval_context_limit", "label": "评估上下文条数", "type": "int", "min": 1, "max": 200},
         {"key": "trigger_eval_image_wait", "label": "等待图片识别（秒）", "type": "float", "min": 0, "max": 60},
         {"key": "trigger_memory_limit", "label": "相关记忆条数（0 关闭）", "type": "int", "min": 0, "max": 10},
         {"key": "trigger_memory_min_score", "label": "记忆相似度阈值", "type": "float", "min": 0, "max": 1},
-        {"key": "trigger_delay", "label": "触发延迟（秒）", "type": "float", "min": 0, "max": 30},
-        {"key": "trigger_wait_timeout", "label": "等待续写超时（秒）", "type": "float", "min": 5, "max": 300},
+        {"key": "trigger_delay", "label": "直通触发延迟（秒）", "type": "float", "min": 0, "max": 30},
         {"key": "trigger_qps", "label": "全局评估 QPS", "type": "float", "min": 0.01, "max": 10},
         {"key": "trigger_bucket_capacity", "label": "回复令牌桶容量", "type": "int", "min": 1, "max": 100},
         {"key": "trigger_bucket_refill", "label": "令牌恢复间隔（秒）", "type": "float", "min": 0.1, "max": 3600},
@@ -55,7 +58,7 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
 STAGE_SLOTS = {"vision": "vision", "trigger": "trigger", "executor": "executor"}
 STAGE_PROMPTS = {
     "vision": ["vision.describe", "vision.refine"],
-    "trigger": ["trigger.persona", "trigger.eval_format", "trigger.waiting_format"],
+    "trigger": ["trigger.persona", "trigger.eval_format"],
     "executor": ["persona.executor"],
 }
 
