@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 from dataclasses import dataclass
 
 from PIL import Image
@@ -119,6 +120,7 @@ def _prepare_mask_sync(
     *,
     target_size: tuple[int, int],
     max_bytes: int,
+    binary: bool = False,
 ) -> PreparedImage:
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img.load()
@@ -131,8 +133,14 @@ def _prepare_mask_sync(
             raise ValueError(f"蒙版图片 #{file_id} 没有任何透明区域（Alpha 全为 255），无法定位重绘区域")
         if rgba.size != target_size:
             rgba = rgba.resize(target_size, Image.Resampling.NEAREST)
+        if binary:
+            if alpha_extrema[0] >= 128:
+                raise ValueError(f"蒙版图片 #{file_id} 没有任何有效透明区域（Alpha 均 >= 128），无法定位重绘区域")
+            out_img = rgba.getchannel("A").point(lambda a: 255 if a < 128 else 0, mode="L").convert("RGB")
+        else:
+            out_img = rgba
         buf = io.BytesIO()
-        rgba.save(buf, format="PNG", optimize=True)
+        out_img.save(buf, format="PNG", optimize=True)
         data = buf.getvalue()
         if len(data) > max_bytes:
             raise ValueError(f"蒙版图片 #{file_id} 超过大小上限 ({len(data)} > {max_bytes})")
@@ -140,8 +148,8 @@ def _prepare_mask_sync(
             file_id=file_id,
             data=data,
             mime_type="image/png",
-            width=rgba.width,
-            height=rgba.height,
+            width=out_img.width,
+            height=out_img.height,
             filename=f"mask_{file_id}.png",
         )
 
@@ -177,12 +185,48 @@ async def prepare_reference_images(
     return prepared
 
 
+def _ensure_min_area_sync(image: PreparedImage, min_area: int) -> PreparedImage:
+    if image.width * image.height >= min_area:
+        return image
+    scale = math.sqrt(min_area / max(1, image.width * image.height))
+    new_w = max(1, math.ceil(image.width * scale))
+    new_h = max(1, math.ceil(image.height * scale))
+    with Image.open(io.BytesIO(image.data)) as img:
+        img.load()
+        has_alpha = "A" in img.getbands() or "transparency" in img.info or img.mode in {"RGBA", "LA", "PA"}
+        mode = "RGBA" if has_alpha else "RGB"
+        resized = img.convert(mode).resize((new_w, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        if has_alpha or image.mime_type == "image/png":
+            resized.save(buf, format="PNG", optimize=True)
+            out_mime, ext = "image/png", "png"
+        else:
+            resized.save(buf, format="JPEG", quality=92, optimize=True)
+            out_mime, ext = "image/jpeg", "jpg"
+    return PreparedImage(
+        file_id=image.file_id,
+        data=buf.getvalue(),
+        mime_type=out_mime,
+        width=new_w,
+        height=new_h,
+        filename=f"ref_{image.file_id}.{ext}",
+    )
+
+
+async def ensure_min_image_area(image: PreparedImage, *, min_area: int = 512 * 512) -> PreparedImage:
+    if image.width * image.height >= min_area:
+        return image
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, lambda: _ensure_min_area_sync(image, min_area))
+
+
 async def prepare_mask_image(
     file_store: FileStore,
     mask_file_id: int,
     *,
     target_size: tuple[int, int],
     max_bytes: int = 16 * 1024 * 1024,
+    binary: bool = False,
 ) -> PreparedImage:
     fid = int(mask_file_id)
     stored, raw_bytes = await file_store.materialize(fid)
@@ -191,5 +235,11 @@ async def prepare_mask_image(
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         None,
-        lambda: _prepare_mask_sync(fid, raw_bytes, target_size=target_size, max_bytes=max_bytes),
+        lambda: _prepare_mask_sync(
+            fid,
+            raw_bytes,
+            target_size=target_size,
+            max_bytes=max_bytes,
+            binary=binary,
+        ),
     )

@@ -12,7 +12,7 @@ from PIL import Image
 
 from sophos.api import create_app
 from sophos.file_store import FileStore, StoredFile
-from sophos.media_prep import prepare_mask_image, prepare_reference_images
+from sophos.media_prep import ensure_min_image_area, prepare_mask_image, prepare_reference_images
 from sophos.tools.image_assets import DeleteImageAssetTool, ListImageAssetsTool, SaveImageAssetTool
 from sophos.tools.image_gen import (
     ImageGenerationTool,
@@ -81,6 +81,18 @@ class MediaPrepTests(unittest.IsolatedAsyncioTestCase):
         aligned = await prepare_mask_image(self.store, valid_mask.id, target_size=(32, 24))
         self.assertEqual((aligned.width, aligned.height), (32, 24))
         self.assertEqual(aligned.mime_type, "image/png")
+
+        binary = await prepare_mask_image(self.store, valid_mask.id, target_size=(16, 16), binary=True)
+        self.assertEqual(binary.mime_type, "image/png")
+        with Image.open(io.BytesIO(binary.data)) as img:
+            self.assertEqual(img.mode, "RGB")
+            self.assertEqual(img.getpixel((0, 0)), (0, 0, 0))
+            self.assertEqual(img.getpixel((8, 8)), (255, 255, 255))
+
+        small_ref = (await prepare_reference_images(self.store, [bad_rgb.id]))[0]
+        upscaled = await ensure_min_image_area(small_ref, min_area=512 * 512)
+        self.assertGreaterEqual(upscaled.width * upscaled.height, 512 * 512)
+        self.assertIs(await ensure_min_image_area(upscaled, min_area=512 * 512), upscaled)
 
 
 class AdvancedImageGenTests(unittest.IsolatedAsyncioTestCase):
@@ -197,6 +209,79 @@ class AdvancedImageGenTests(unittest.IsolatedAsyncioTestCase):
                     g_body["generationConfig"]["imageConfig"],
                     {"aspectRatio": "16:9", "imageSize": "2K"},
                 )
+
+    async def test_gemini_nano_banana_3_config_binary_mask_and_skips_thought_parts(self) -> None:
+        draft_b64 = base64.b64encode(_make_png((255, 0, 0, 255))).decode("ascii")
+        svg_b64 = base64.b64encode(b"<svg></svg>").decode("ascii")
+        final_b64 = base64.b64encode(_make_png((0, 255, 0, 255))).decode("ascii")
+        received: dict = {}
+
+        async def banana3_handler(request: web.Request) -> web.Response:
+            received["body"] = await request.json()
+            return web.json_response(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "inlineData": {"mimeType": "image/png", "data": draft_b64}},
+                                    {"inlineData": {"mimeType": "image/svg+xml", "data": svg_b64}},
+                                    {"inlineData": {"mimeType": "image/png", "data": final_b64}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1beta1/models/gemini-nano-banana-3:generateContent", banana3_handler)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = _FakeFilePool()
+            fstore = FileStore(pool, data_dir=tmp, min_free_bytes=0)  # type: ignore[arg-type]
+            ref = await fstore.put_bytes(_make_png((200, 10, 10, 255), (32, 24)), kind="image")
+            style_ref = await fstore.put_bytes(_make_png((10, 10, 200, 255), (32, 24)), kind="image")
+            mask = await fstore.put_bytes(_make_mask((16, 16), transparent=True), kind="image")
+            prep_refs = await prepare_reference_images(fstore, [ref.id, style_ref.id], max_count=14)
+            prep_mask = await prepare_mask_image(fstore, mask.id, target_size=(32, 24), binary=True)
+
+            async with TestServer(app) as server:
+                tool = ImageGenerationTool()
+                url, b64 = await tool._call_gemini(
+                    f"http://127.0.0.1:{server.port}/v1beta1",
+                    "g-key",
+                    "gemini-nano-banana-3",
+                    "replace mug",
+                    size="8K",
+                    fmt="jpeg",
+                    quality="high",
+                    aspect_ratio="16:9",
+                    background="transparent",
+                    prepared_refs=prep_refs,
+                    prepared_mask=prep_mask,
+                )
+                self.assertIsNone(url)
+                self.assertEqual(b64, final_b64)
+                body = received["body"]
+                self.assertEqual(
+                    body["generationConfig"]["imageConfig"],
+                    {
+                        "aspectRatio": "16:9",
+                        "imageSize": "8K",
+                        "background": "TRANSPARENT",
+                        "imageOutputOptions": {"mimeType": "image/png"},
+                    },
+                )
+                self.assertEqual(
+                    body["generationConfig"]["thinkingConfig"],
+                    {"thinkingLevel": "HIGH"},
+                )
+                parts = body["contents"][0]["parts"]
+                self.assertEqual(parts[0]["imageMetadata"], {"referenceType": "BASE_IMAGE"})
+                self.assertNotIn("imageMetadata", parts[1])
+                self.assertEqual(parts[2]["imageMetadata"], {"referenceType": "MASK"})
+                self.assertEqual(parts[-1]["text"], "replace mug")
 
     async def test_deliver_false_stores_without_sending_message(self) -> None:
         png = _make_png()

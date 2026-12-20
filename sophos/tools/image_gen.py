@@ -17,7 +17,12 @@ import aiohttp
 from sophos import observability
 from sophos.file_store import FileStore, FileStoreError, StoredFile
 from sophos.llm.provider_manager import resolve_base_url
-from sophos.media_prep import PreparedImage, prepare_mask_image, prepare_reference_images
+from sophos.media_prep import (
+    PreparedImage,
+    ensure_min_image_area,
+    prepare_mask_image,
+    prepare_reference_images,
+)
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
 from sophos.tools.base import Tool
@@ -25,8 +30,9 @@ from sophos.tools.base import Tool
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DESCRIPTION = (
-    "调用图像生成/编辑 API（支持文生图、以图生图、局部改图与多图参考融合），"
-    "结果自动落盘并可发送到当前对话"
+    "调用图像生成/编辑 API（支持文生图、以图生图、多图参考融合与蒙版局部重绘），异步生成并自动落盘；"
+    "多槽位时按各槽位特点选型，保持人物/画风一致优先传参考图 file_id，"
+    "做贴纸或抠图用 background='transparent' 配 png，仅做中间素材时设 deliver=false"
 )
 _DEFAULT_SIZE = "auto"
 _DEFAULT_ASPECT_RATIO = "auto"
@@ -68,6 +74,18 @@ _FORMAT_OPTIONS = ["png", "jpeg", "webp"]
 _QUALITY_OPTIONS = ["auto", "low", "medium", "high"]
 _BACKGROUND_OPTIONS = ["auto", "transparent", "opaque"]
 
+_FORMAT_TO_MIME: dict[str, str] = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+
+_BANANA3_THINKING_LEVEL: dict[str, str] = {
+    "low": "MINIMAL",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+}
+
 _SIZE_TO_ASPECT_RATIO: dict[str, str] = {
     "1024x1024": "1:1",
     "2048x2048": "1:1",
@@ -76,6 +94,9 @@ _SIZE_TO_ASPECT_RATIO: dict[str, str] = {
     "2048x1152": "16:9",
     "3840x2160": "16:9",
     "2160x3840": "9:16",
+    "7680x4320": "16:9",
+    "4320x7680": "9:16",
+    "8192x8192": "1:1",
 }
 
 _DEFAULT_PARAMETERS: dict[str, Any] = {
@@ -107,7 +128,10 @@ _DEFAULT_PARAMETERS: dict[str, Any] = {
         },
         "size": {
             "type": "string",
-            "description": "图片尺寸，如 1024x1024、1536x1024、2048x2048 等，默认 auto",
+            "description": (
+                "图片尺寸或分辨率档位，如 1024x1024、1536x1024、2048x2048、"
+                "2K、4K、8K（8K 仅高分槽位支持），默认 auto"
+            ),
         },
         "format": {
             "type": "string",
@@ -122,7 +146,7 @@ _DEFAULT_PARAMETERS: dict[str, Any] = {
         "background": {
             "type": "string",
             "enum": _BACKGROUND_OPTIONS,
-            "description": "背景类型：auto / transparent（透明底，适合表情包贴纸）/ opaque",
+            "description": "背景类型：auto / transparent（透明底，配 png 适合表情包贴纸与抠图素材）/ opaque",
         },
         "deliver": {
             "type": "boolean",
@@ -144,17 +168,44 @@ def _is_imagen_model(model_name: str) -> bool:
     return "imagen" in model_name.lower()
 
 
-def _resolve_gemini_image_config(size: str, aspect_ratio: str) -> dict[str, Any]:
+def _is_nano_banana_3(model_name: str) -> bool:
+    return "nano-banana-3" in model_name.lower()
+
+
+def _resolve_gemini_image_config(
+    size: str,
+    aspect_ratio: str,
+    *,
+    model: str = "",
+    fmt: str = _DEFAULT_FORMAT,
+    background: str = _DEFAULT_BACKGROUND,
+) -> dict[str, Any]:
+    is_banana3 = _is_nano_banana_3(model)
     image_config: dict[str, Any] = {}
     if aspect_ratio and aspect_ratio != "auto":
         image_config["aspectRatio"] = aspect_ratio
     elif size in _SIZE_TO_ASPECT_RATIO:
         image_config["aspectRatio"] = _SIZE_TO_ASPECT_RATIO[size]
     if size and size != "auto":
-        if "3840" in size or "4k" in size.lower():
+        size_lower = size.lower().strip()
+        if is_banana3 and ("8k" in size_lower or "7680" in size_lower or "8192" in size_lower):
+            image_config["imageSize"] = "8K"
+        elif "3840" in size_lower or "4096" in size_lower or "4k" in size_lower:
             image_config["imageSize"] = "4K"
-        elif "2048" in size or "2k" in size.lower():
+        elif "2048" in size_lower or "2k" in size_lower:
             image_config["imageSize"] = "2K"
+        elif is_banana3 and "1k" in size_lower:
+            image_config["imageSize"] = "1K"
+    if is_banana3:
+        if background == "transparent":
+            image_config["background"] = "TRANSPARENT"
+            image_config["imageOutputOptions"] = {"mimeType": "image/png"}
+        else:
+            if background == "opaque":
+                image_config["background"] = "OPAQUE"
+            mime = _FORMAT_TO_MIME.get(fmt.lower().strip())
+            if mime:
+                image_config["imageOutputOptions"] = {"mimeType": mime}
     return image_config
 
 
@@ -906,13 +957,21 @@ class ImageGenerationTool(Tool):
             if file_store is None:
                 return {"error": "文件存储未初始化，无法读取参考图"}
             try:
-                prepared_refs = await prepare_reference_images(file_store, reference_file_ids)
+                is_banana3 = api_type == "gemini" and _is_nano_banana_3(model_name)
+                prepared_refs = await prepare_reference_images(
+                    file_store,
+                    reference_file_ids,
+                    max_count=14 if is_banana3 else 8,
+                )
                 if mask_file_id is not None:
+                    if is_banana3:
+                        prepared_refs[0] = await ensure_min_image_area(prepared_refs[0])
                     base_img = prepared_refs[0]
                     prepared_mask = await prepare_mask_image(
                         file_store,
                         mask_file_id,
                         target_size=(base_img.width, base_img.height),
+                        binary=is_banana3,
                     )
             except (FileStoreError, ValueError) as exc:
                 return {"error": str(exc)}
@@ -1159,6 +1218,8 @@ class ImageGenerationTool(Tool):
             prompt=prompt,
             size=size,
             aspect_ratio=aspect_ratio,
+            fmt=fmt,
+            quality=quality,
             background=background,
             prepared_refs=prepared_refs or [],
             prepared_mask=prepared_mask,
@@ -1175,6 +1236,8 @@ class ImageGenerationTool(Tool):
         prompt: str,
         size: str,
         aspect_ratio: str,
+        fmt: str = _DEFAULT_FORMAT,
+        quality: str = _DEFAULT_QUALITY,
         background: str,
         prepared_refs: list[PreparedImage],
         prepared_mask: PreparedImage | None,
@@ -1183,40 +1246,54 @@ class ImageGenerationTool(Tool):
     ) -> tuple[str | None, str | None]:
         gemini_base = base_url.strip().rstrip("/")
         url = f"{gemini_base}/models/{model}:generateContent"
+        is_banana3 = _is_nano_banana_3(model)
 
         parts: list[dict[str, Any]] = []
-        for ref in prepared_refs:
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": ref.mime_type,
-                        "data": base64.b64encode(ref.data).decode("ascii"),
-                    }
+        for idx, ref in enumerate(prepared_refs):
+            part: dict[str, Any] = {
+                "inlineData": {
+                    "mimeType": ref.mime_type,
+                    "data": base64.b64encode(ref.data).decode("ascii"),
                 }
-            )
+            }
+            if is_banana3 and prepared_mask is not None and idx == 0:
+                part["imageMetadata"] = {"referenceType": "BASE_IMAGE"}
+            parts.append(part)
         text_prompt = prompt
         if prepared_mask is not None:
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": prepared_mask.mime_type,
-                        "data": base64.b64encode(prepared_mask.data).decode("ascii"),
-                    }
+            mask_part: dict[str, Any] = {
+                "inlineData": {
+                    "mimeType": prepared_mask.mime_type,
+                    "data": base64.b64encode(prepared_mask.data).decode("ascii"),
                 }
-            )
-            text_prompt = (
-                "The last attached image is an alpha inpainting mask for the first image: "
-                "modify only the transparent region of the mask and preserve all opaque areas unchanged.\n"
-                f"{text_prompt}"
-            )
-        if background == "transparent" and "transparent" not in text_prompt.lower():
+            }
+            if is_banana3:
+                mask_part["imageMetadata"] = {"referenceType": "MASK"}
+            else:
+                text_prompt = (
+                    "The last attached image is an alpha inpainting mask for the first image: "
+                    "modify only the transparent region of the mask and preserve all opaque areas unchanged.\n"
+                    f"{text_prompt}"
+                )
+            parts.append(mask_part)
+        if not is_banana3 and background == "transparent" and "transparent" not in text_prompt.lower():
             text_prompt = f"{text_prompt}\nUse a clean transparent background."
         parts.append({"text": text_prompt})
 
         gen_config: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
-        image_config = _resolve_gemini_image_config(size, aspect_ratio)
+        image_config = _resolve_gemini_image_config(
+            size,
+            aspect_ratio,
+            model=model,
+            fmt=fmt,
+            background=background,
+        )
         if image_config:
             gen_config["imageConfig"] = image_config
+        if is_banana3:
+            thinking_level = _BANANA3_THINKING_LEVEL.get(quality.lower().strip())
+            if thinking_level:
+                gen_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
 
         payload = {
             "contents": [{"role": "user", "parts": parts}],
@@ -1250,10 +1327,12 @@ class ImageGenerationTool(Tool):
             for candidate in data.get("candidates") or []:
                 content = candidate.get("content") or {}
                 for part in content.get("parts") or []:
+                    if part.get("thought"):
+                        continue
                     inline = part.get("inlineData") or part.get("inline_data")
                     if isinstance(inline, dict) and inline.get("data"):
-                        mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
-                        if not mime or mime.startswith("image/"):
+                        mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+                        if not mime or (mime.startswith("image/") and mime != "image/svg+xml"):
                             return None, str(inline["data"])
                     if isinstance(part.get("text"), str) and part["text"].strip():
                         text_notes.append(part["text"].strip())
