@@ -28,7 +28,7 @@ export interface StatsData {
   trend: { at: string; messages: number; replies: number; tokens: number }[]
   conversations: { id: number; name: string; kind: string; messages: number; replies: number; tokens: number; last_active: string | null }[]
   trigger: {
-    simple: number; evaluations: number; irrelevant: number; relevant_more: number; relevant_done: number
+    simple: number; evaluations: number; irrelevant: number; relevant_more: number; chime?: number; relevant_done: number
     invalid: number; incomplete: number; rate_limited: number; locked: number; replied: number; average_ms: number | null
   }
   errors: { conversation_id: number | null; conversation_name: string; stage: string; error: string; count: number; last_at: string }[]

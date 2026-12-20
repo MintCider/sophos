@@ -104,7 +104,7 @@ class TriggerTelemetryTests(unittest.IsolatedAsyncioTestCase):
             conversation_id=42, self_user_id=7, state={}, store=object(),
             provider_mgr=SimpleNamespace(get_trigger_provider=lambda: provider, get_embedding_provider=lambda: None),
         )
-        tc = SimpleNamespace(latest_id=12, query="test", history_text="", pending_text="user: test", pending_user_ids=(1,))
+        tc = SimpleNamespace(latest_id=12, query="test", history_text="", pending_text="user: test")
         with patch("sophos.trigger_context.load_rows", AsyncMock(return_value=[])), \
              patch("sophos.trigger_context.build_trigger_context", return_value=tc), \
              patch("sophos.trigger_context.static_persona_values", AsyncMock(return_value={})), \

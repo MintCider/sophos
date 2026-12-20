@@ -39,11 +39,12 @@ _DEFAULTS: dict[str, Any] = {
     # Agent 工作流；None 使用内置 collector/actor 图
     "agent_workflow": None,
     # 触发器引擎
+    "trigger_chime_percent": 45.0,
+    "trigger_chime_decay": 0.45,
+    "trigger_cooldown_half_life": 180.0,
     "trigger_delay": 2.0,
-    "trigger_debounce_seconds": 4.0,
-    "trigger_debounce_max_wait": 12.0,
-    "trigger_fatigue_half_life": 240.0,
-    "trigger_proactive_scale": 1.0,
+    "trigger_debounce_seconds": 3.0,
+    "trigger_debounce_max_wait": 10.0,
     "trigger_qps": 0.5,
     "trigger_eval_context_limit": 20,
     "trigger_eval_max_tokens": 128,

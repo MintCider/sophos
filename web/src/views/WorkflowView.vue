@@ -283,6 +283,33 @@ const selectedStage = computed<StageId | null>(() =>
   selected.value.startsWith('stage:') ? (selected.value.slice(6) as StageId) : null,
 )
 
+const PRIMARY_TRIGGER_KEYS = new Set([
+  'trigger_chime_percent',
+  'trigger_chime_decay',
+  'trigger_cooldown_half_life',
+])
+
+const chimeDecaySteps = computed(() => {
+  const base = Math.max(0, Math.min(100, Number(settingDrafts.trigger_chime_percent ?? 45)))
+  const decay = Math.max(0.05, Math.min(1, Number(settingDrafts.trigger_chime_decay ?? 0.45)))
+  const labels = ['空闲', '刚说 1 句', '连说 2 句', '连说 3 句']
+  return labels.map((label, heat) => ({
+    label,
+    percent: Math.round(base * Math.pow(decay, heat)),
+  }))
+})
+
+function visibleStageSettings(stage: StageId): Setting[] {
+  const items = catalog.value?.settings[stage] ?? []
+  return stage === 'trigger' ? items.filter((item) => !PRIMARY_TRIGGER_KEYS.has(item.key)) : items
+}
+
+function settingStep(item: Setting): number {
+  if (item.key === 'random_trigger_percent' || item.type === 'int') return 1
+  if (item.key === 'trigger_memory_min_score') return 0.1
+  return 0.5
+}
+
 const slotOptions = computed(() => (catalog.value?.node_slots ?? []).map((s) => ({ label: s, value: s })))
 const categoryOptions = [
   { label: '读取 (input)', value: 'input' },
@@ -797,15 +824,43 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="catalog.settings[selectedStage]?.length" class="field-grid">
-            <label v-for="item in catalog.settings[selectedStage]" :key="item.key" class="field">
+          <div v-if="selectedStage === 'trigger'" class="slot-block">
+            <span class="slot-block__label">感兴趣主动插话与冷却</span>
+            <label class="field">
+              <span>感兴趣插话概率（%）</span>
+              <NInputNumber v-model:value="settingDrafts.trigger_chime_percent" size="small" :min="0" :max="100" :step="5" />
+            </label>
+            <div class="field-grid">
+              <label class="field">
+                <span>每次发言衰减折扣</span>
+                <NInputNumber v-model:value="settingDrafts.trigger_chime_decay" size="small" :min="0.05" :max="1" :step="0.05" />
+              </label>
+              <label class="field">
+                <span>热度半衰期（秒）</span>
+                <NInputNumber v-model:value="settingDrafts.trigger_cooldown_half_life" size="small" :min="10" :max="3600" :step="30" />
+              </label>
+            </div>
+            <div class="decay-preview">
+              <div v-for="step in chimeDecaySteps" :key="step.label" class="decay-step">
+                <div class="decay-step__bar"><span :style="{ width: `${step.percent}%` }" /></div>
+                <div class="decay-step__meta">
+                  <span>{{ step.label }}</span>
+                  <strong>{{ step.percent }}%</strong>
+                </div>
+              </div>
+            </div>
+            <span class="decay-note">直接互动（叫你 / 提问 / 回你话）固定必回，不受冷却衰减影响</span>
+          </div>
+
+          <div v-if="visibleStageSettings(selectedStage).length" class="field-grid">
+            <label v-for="item in visibleStageSettings(selectedStage)" :key="item.key" class="field">
               <span>{{ item.label }}</span>
               <NInputNumber
                 v-model:value="settingDrafts[item.key]"
                 size="small"
                 :min="item.min"
                 :max="item.max"
-                :step="item.key === 'random_trigger_percent' ? 1 : item.type === 'int' ? 1 : 0.5"
+                :step="settingStep(item)"
                 :precision="item.type === 'int' ? 0 : undefined"
               />
             </label>
@@ -1171,6 +1226,53 @@ onBeforeUnmount(() => {
 .slot-block__label {
   font-size: 0.78rem;
   opacity: 0.65;
+}
+
+.decay-preview {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.decay-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(120, 110, 155, 0.06);
+}
+
+.decay-step__bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(120, 110, 155, 0.14);
+  overflow: hidden;
+}
+
+.decay-step__bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #65b8a0, #8875e8);
+  transition: width 0.15s ease;
+}
+
+.decay-step__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.74rem;
+}
+
+.decay-step__meta > span {
+  opacity: 0.72;
+}
+
+.decay-note {
+  font-size: 0.73rem;
+  opacity: 0.62;
+  line-height: 1.35;
 }
 
 .slot-actions {

@@ -109,8 +109,9 @@ const metrics = computed(() => [
 const evaluations = computed(() => data.value?.trigger.evaluations ?? 0)
 const results = computed(() => [
   { label: '不参与', count: data.value?.trigger.irrelevant ?? 0, color: '#a8a1c2' },
-  { label: '继续观察', count: data.value?.trigger.relevant_more ?? 0, color: '#73a4dc' },
-  { label: '参与对话', count: data.value?.trigger.relevant_done ?? 0, color: '#8875e8' },
+  { label: '冷却跳过', count: data.value?.trigger.relevant_more ?? 0, color: '#73a4dc' },
+  { label: '感兴趣插话', count: data.value?.trigger.chime ?? 0, color: '#50aa8a' },
+  { label: '直接互动', count: data.value?.trigger.relevant_done ?? 0, color: '#8875e8' },
   { label: '无效 / 未完成', count: (data.value?.trigger.invalid ?? 0) + (data.value?.trigger.incomplete ?? 0), color: '#d6ad6e' },
 ])
 const errors = computed(() => (data.value?.errors ?? []).map(e => ({ ...e, title: `${e.stage} 调用异常`, context: `${e.conversation_name} · ${e.error}`, time: timeLabel(e.last_at, range.value !== 'today') })))
@@ -128,7 +129,8 @@ const bars = computed(() => {
 const chartTicks = computed(() => range.value === 'today' ? ['00:00', '06:00', '12:00', '18:00', '23:00'] : [bars.value[0]?.label, bars.value[Math.floor(bars.value.length / 2)]?.label, bars.value.at(-1)?.label])
 const drawerTitle = computed(() => detail.value === 'trigger' ? 'Trigger 评估记录' : detail.value === 'errors' ? '最近异常' : detail.value === 'tools' ? '联网搜索调用记录' : '模型用量明细')
 const sourceLabels: Record<string, string> = { simple: '简易触发', llm: 'LLM 评估', timeout: '等待超时触发' }
-const statusLabels: Record<string, string> = { pending: '等待执行', ignored: '不参与', waiting: '继续观察', responding: '正在回复', replied: '已发送', no_reply: '未发送', rate_limited: '被限流', locked: '会话锁占用', failed: '失败', coalesced: '合并至待执行触发', invalid: '结果格式无效', interrupted: '重启中断', reevaluated: '已重新评估', waiting_timeout: '等待超时' }
+const resultLabels: Record<string, string> = { ignore: '不参与', chime: '感兴趣插话', direct: '直接互动', irrelevant: '不参与', relevant_done: '参与对话', relevant_more: '继续观察' }
+const statusLabels: Record<string, string> = { pending: '等待执行', ignored: '不参与', cooldown: '冷却跳过', waiting: '继续观察', responding: '正在回复', replied: '已发送', no_reply: '未发送', rate_limited: '被限流', locked: '会话锁占用', failed: '失败', coalesced: '合并至待执行触发', invalid: '结果格式无效', interrupted: '重启中断', reevaluated: '已重新评估', waiting_timeout: '等待超时' }
 </script>
 
 <template>
@@ -228,7 +230,7 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
 
     <div class="bottom-grid">
       <section class="panel glass-panel trigger-panel">
-        <div class="panel-heading"><h2><Radio :size="17" />Trigger</h2><button class="text-button" @click="detail = 'trigger'">评估记录 <ArrowUpRight :size="14" /></button></div>
+        <div class="panel-heading"><h2><Radio :size="17" />Trigger</h2><div class="heading-actions"><RouterLink class="text-button" :to="{ name: 'workflow', query: { node: 'stage:trigger' } }">触发设置</RouterLink><button class="text-button" @click="detail = 'trigger'">评估记录 <ArrowUpRight :size="14" /></button></div></div>
         <div class="trigger-metrics">
           <div><strong>{{ format(data.trigger.simple) }}</strong><span>简易触发</span></div>
           <div><strong>{{ format(evaluations) }}</strong><span>LLM 评估</span></div>
@@ -270,7 +272,7 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
           </template>
           <template v-else-if="detail === 'trigger'">
             <h3>{{ sourceLabels[record.source ?? ''] ?? record.source }} <NTag size="small" :bordered="false">{{ statusLabels[record.status ?? ''] ?? record.status }}</NTag></h3>
-            <p v-if="record.result">评估：{{ record.result }}{{ record.waiting ? '（重评）' : '' }} · {{ record.duration_ms }} ms</p>
+            <p v-if="record.result">判定：{{ resultLabels[record.result] ?? record.result }}{{ record.waiting ? '（重评）' : '' }} · {{ record.duration_ms }} ms</p>
             <p v-if="record.raw_result" class="raw-result">{{ record.raw_result }}</p>
             <p>实际发送 {{ record.sent_count }} 条消息<span v-if="record.message_id"> · 消息 #{{ record.message_id }}</span></p>
           </template>
@@ -299,6 +301,7 @@ h2 { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap:
 button { font: inherit; color: inherit; cursor: pointer; }
 button:focus-visible, .bar-group:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .page-header, .heading, .filters, .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.heading-actions { display: flex; align-items: center; gap: 12px; }
 .filters { flex-wrap: wrap; }
 .heading { justify-content: flex-start; }
 .conversation-select { width: 210px; }

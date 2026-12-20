@@ -8,9 +8,10 @@ from sophos import prompts, runtime_config
 from sophos.trigger_context import bot_name, build_trigger_context, persona_values
 from sophos.trigger_engine import (
     TriggerEngine,
+    TriggerEval,
     TriggerModifiers,
-    TriggerScores,
-    _parse_scores,
+    _format_summary,
+    _parse_eval,
     decide_trigger,
 )
 
@@ -69,7 +70,6 @@ class TriggerContextTests(unittest.TestCase):
             f"用户10: 陛下腿好长\n{name}: 腿好长喵\n用户10: [回复 {name}: 腿好长喵]哈哈",
         )
         self.assertEqual(tc.pending_ids, [3])
-        self.assertEqual(tc.pending_user_ids, (10,))
 
     def test_pending_image_message_is_visible(self) -> None:
         rows = [_row(1, 10, "", enrichment_status="pending", raw_message=[{"type": "image", "data": {}}])]
@@ -85,7 +85,6 @@ class TriggerContextTests(unittest.TestCase):
         self.assertEqual(tc.history_text, "用户10: m1\n用户10: m2")
         self.assertEqual(tc.pending_text, "用户10: m3\n用户11: m4")
         self.assertEqual(tc.pending_ids, [3, 4])
-        self.assertEqual(tc.pending_user_ids, (10, 11))
         self.assertEqual(tc.query, "m3\nm4")
 
     def test_nothing_new(self) -> None:
@@ -120,57 +119,53 @@ class PersonaValuesTests(unittest.TestCase):
         self.assertEqual(self._values([{"content": "x", "created_at": None, "score": 0.9}])["memories"], "")
 
 
-class ParseScoresTests(unittest.TestCase):
+class ParseEvalTests(unittest.TestCase):
     def test_valid_json_and_fences(self) -> None:
-        s = _parse_scores('{"r":"茶茶晒卡组","d":1,"i":2,"v":1}')
-        self.assertEqual(s, TriggerScores(direct=1, interest=2, value=1, reason="茶茶晒卡组"))
+        e = _parse_eval('{"reason":"茶茶继续晒卡组","decision":"chime"}')
+        self.assertEqual(e, TriggerEval(decision="chime", reason="茶茶继续晒卡组"))
 
-        fenced = _parse_scores('```json\n{"r":"喊猫猫改图","d":3,"i":0,"v":2}\n```')
-        self.assertEqual(fenced, TriggerScores(direct=3, interest=0, value=2, reason="喊猫猫改图"))
+        fenced = _parse_eval('```json\n{"reason":"在向我提问什么梗","decision":"DIRECT"}\n```')
+        self.assertEqual(fenced, TriggerEval(decision="direct", reason="在向我提问什么梗"))
 
-        wrapped = _parse_scores('结果：{"d":0,"i":1,"v":0}')
-        self.assertEqual(wrapped, TriggerScores(direct=0, interest=1, value=0, reason=""))
+        wrapped = _parse_eval('判定：{"decision":"ignore"}')
+        self.assertEqual(wrapped, TriggerEval(decision="ignore", reason=""))
 
-    def test_rejects_invalid_or_out_of_range(self) -> None:
-        self.assertIsNone(_parse_scores("relevant_done"))
-        self.assertIsNone(_parse_scores('{"d":4,"i":1,"v":1}'))
-        self.assertIsNone(_parse_scores('{"d":1,"i":2,"v":3}'))
-        self.assertIsNone(_parse_scores('{"d":true,"i":2,"v":1}'))
-        self.assertIsNone(_parse_scores('{"d":1,"i":2}'))
+    def test_rejects_invalid_decision(self) -> None:
+        self.assertIsNone(_parse_eval("relevant_done"))
+        self.assertIsNone(_parse_eval('{"decision":"maybe"}'))
+        self.assertIsNone(_parse_eval('{"decision":1}'))
+        self.assertIsNone(_parse_eval('{"reason":"缺少字段"}'))
 
 
 class DecideTriggerTests(unittest.TestCase):
-    def test_direct_call_bypasses_fatigue_and_respects_responsive_modifier(self) -> None:
-        scores = TriggerScores(direct=3, interest=0, value=2)
-        d = decide_trigger(scores, fatigue=5.0, streak=4, roll=0.5)
+    def test_direct_bypasses_heat_and_respects_responsive_modifier(self) -> None:
+        ev = TriggerEval(decision="direct", reason="直接提问")
+        d = decide_trigger(ev, heat=4.0, roll=0.95)
         self.assertTrue(d.should_trigger)
-        self.assertAlmostEqual(d.probability, 0.98)
+        self.assertAlmostEqual(d.probability, 1.0)
+        self.assertIn("直接互动", _format_summary(ev, d))
 
-        sleeping = decide_trigger(scores, fatigue=0.0, streak=0, modifiers=TriggerModifiers(proactive=0.0, responsive=0.1), roll=0.5)
+        sleeping = decide_trigger(ev, heat=0.0, modifiers=TriggerModifiers(proactive=0.0, responsive=0.1), roll=0.5)
         self.assertFalse(sleeping.should_trigger)
-        self.assertAlmostEqual(sleeping.probability, 0.098)
+        self.assertAlmostEqual(sleeping.probability, 0.1)
 
-    def test_direct2_decays_with_streak_and_wraps_up_on_low_value(self) -> None:
-        first = decide_trigger(TriggerScores(direct=2, interest=1, value=1), fatigue=0.0, streak=0, roll=0.5)
-        third = decide_trigger(TriggerScores(direct=2, interest=1, value=1), fatigue=2.0, streak=2, roll=0.5)
-        wrapup = decide_trigger(TriggerScores(direct=2, interest=2, value=0), fatigue=1.0, streak=1, roll=0.5)
-        self.assertGreater(first.probability, 0.65)
-        self.assertLess(third.probability, 0.35)
-        self.assertLess(wrapup.probability, 0.10)
+    def test_chime_decays_with_heat(self) -> None:
+        ev = TriggerEval(decision="chime", reason="群友晒游戏截图")
+        idle = decide_trigger(ev, heat=0.0, chime_rate=0.45, decay_factor=0.45, roll=0.3)
+        after_one = decide_trigger(ev, heat=1.0, chime_rate=0.45, decay_factor=0.45, roll=0.3)
+        after_two = decide_trigger(ev, heat=2.0, chime_rate=0.45, decay_factor=0.45, roll=0.3)
 
-    def test_proactive_monologue_damps_sharply_and_stays_capped(self) -> None:
-        # 01:50 Slay the Spire scenario: first screenshot vs subsequent self-monologues
-        opening = decide_trigger(TriggerScores(direct=0, interest=2, value=2), fatigue=0.0, streak=0, roll=0.2)
-        monologue = decide_trigger(TriggerScores(direct=1, interest=2, value=1), fatigue=1.0, streak=1, roll=0.2)
-        maxed = decide_trigger(TriggerScores(direct=0, interest=3, value=2), fatigue=0.0, streak=0, roll=0.9)
-        disliked = decide_trigger(TriggerScores(direct=0, interest=0, value=2), fatigue=0.0, streak=0, roll=0.0)
+        self.assertTrue(idle.should_trigger)
+        self.assertAlmostEqual(idle.probability, 0.45)
+        self.assertFalse(after_one.should_trigger)
+        self.assertAlmostEqual(after_one.probability, 0.2025)
+        self.assertLess(after_two.probability, 0.10)
+        self.assertIn("冷却跳过", _format_summary(ev, after_one))
 
-        self.assertTrue(opening.should_trigger)
-        self.assertAlmostEqual(opening.probability, 0.36)
-        self.assertFalse(monologue.should_trigger)
-        self.assertLess(monologue.probability, 0.06)
-        self.assertLessEqual(maxed.probability, 0.60)
-        self.assertEqual(disliked.probability, 0.0)
+    def test_ignore_is_always_zero(self) -> None:
+        d = decide_trigger(TriggerEval(decision="ignore", reason="闲聊"), heat=0.0, roll=0.0)
+        self.assertFalse(d.should_trigger)
+        self.assertEqual(d.probability, 0.0)
 
 
 class TriggerEngineDebounceTests(unittest.IsolatedAsyncioTestCase):
@@ -201,17 +196,15 @@ class TriggerEngineDebounceTests(unittest.IsolatedAsyncioTestCase):
 
         eval_mock.assert_awaited_once()
 
-    async def test_fatigue_and_streak_update_on_reply(self) -> None:
+    async def test_heat_updates_and_decays(self) -> None:
         engine = TriggerEngine()
         cs = engine._get_state(("conversation", 48))
-        engine._record_reply(cs, user_id=10, now=100.0)
-        self.assertAlmostEqual(engine._decayed_fatigue(cs, now=100.0), 1.0)
-        self.assertEqual(engine._effective_streak(cs, (10,), now=120.0), 1)
-        self.assertEqual(engine._effective_streak(cs, (11,), now=120.0), 0)
-
-        engine._record_reply(cs, user_id=10, now=120.0)
-        self.assertEqual(engine._effective_streak(cs, (10,), now=130.0), 2)
-        self.assertGreater(engine._decayed_fatigue(cs, now=120.0), 1.9)
+        with patch.dict(runtime_config._cache, {"trigger_cooldown_half_life": 180.0}):
+            engine._record_reply(cs, now=100.0)
+            self.assertAlmostEqual(engine._decayed_heat(cs, now=100.0), 1.0)
+            self.assertAlmostEqual(engine._decayed_heat(cs, now=280.0), 0.5)
+            engine._record_reply(cs, now=280.0)
+            self.assertAlmostEqual(engine._decayed_heat(cs, now=280.0), 1.5)
 
 
 if __name__ == "__main__":

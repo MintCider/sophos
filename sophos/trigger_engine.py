@@ -3,7 +3,7 @@
 四个职责：
   1. 延迟积累 — 简易触发（私聊 / @bot / 关键词）后等待 trigger_delay 秒再响应
   2. 前置防抖汇总 — 群聊普通消息在静默窗口内合并批次，再交由轻量 LLM 评估
-  3. 多维评分 + 有状态双通道决策 — LLM 只输出 (d, i, v) 维度分，代码结合疲劳度与连击阻尼采样
+  3. 三分类判定 + 发言热度冷却 — direct 必回；chime 按基础插话概率 × 发言热度衰减抽签；ignore 不参与
   4. Per-context 频率限制 — Token bucket 硬保护
 """
 
@@ -14,12 +14,11 @@ import enum
 import inspect
 import json
 import logging
-import math
 import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sophos import observability, prompts, runtime_config, trigger_context
 from sophos.agent.runs import get_run_tracker
@@ -31,37 +30,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# ── 类型 ──────────────────────────────────────────────────────
-
 ContextKey = tuple[str, int]  # ("conversation", internal conversation_id)
-
-_STREAK_TTL_SECONDS = 180.0
-
-# 主动冒泡基础概率表：行 = interest (0..3)，列 = value (0..2)。
-# 硬封顶 <= 0.60，防止纯兴趣话题退化为每句必回。
-_PROACTIVE_TABLE: tuple[tuple[float, float, float], ...] = (
-    (0.00, 0.00, 0.00),
-    (0.00, 0.02, 0.14),
-    (0.00, 0.07, 0.36),
-    (0.00, 0.14, 0.55),
-)
-
-# direct == 2（延续与 bot 的对话）的基础概率：索引 = value (0..2)。
-_DIRECT2_BASE: tuple[float, float, float] = (0.10, 0.70, 0.95)
+TriggerVerdict = Literal["ignore", "chime", "direct"]
+_VALID_VERDICTS: frozenset[str] = frozenset({"ignore", "chime", "direct"})
 
 
 def _context_key(ctx: PipelineContext) -> ContextKey:
     return ("conversation", ctx.conversation_id)
 
 
-# ── 评分与决策模型 ────────────────────────────────────────────
+# ── 评估与冷却模型 ────────────────────────────────────────────
 
 
 @dataclass(frozen=True, slots=True)
-class TriggerScores:
-    direct: int  # 0..3
-    interest: int  # 0..3
-    value: int  # 0..2
+class TriggerEval:
+    decision: TriggerVerdict
     reason: str = ""
 
 
@@ -76,12 +59,10 @@ class TriggerModifiers:
 @dataclass(frozen=True, slots=True)
 class TriggerDecision:
     should_trigger: bool
+    decision: TriggerVerdict
     probability: float
     roll: float
-    p_direct: float
-    p_proactive: float
-    fatigue: float
-    streak: int
+    heat: float
 
 
 ModifierProvider = Callable[[int], TriggerModifiers | Awaitable[TriggerModifiers]]
@@ -92,56 +73,39 @@ def _clamp01(value: float) -> float:
 
 
 def decide_trigger(
-    scores: TriggerScores,
+    eval_result: TriggerEval,
     *,
-    fatigue: float,
-    streak: int,
-    proactive_scale: float = 1.0,
+    heat: float,
+    chime_rate: float = 0.45,
+    decay_factor: float = 0.45,
     modifiers: TriggerModifiers | None = None,
     roll: float | None = None,
 ) -> TriggerDecision:
-    """根据三维评分与对话状态计算双通道触发概率并采样。"""
+    """根据三分类判定与近期发言热度计算触发概率并采样。"""
     mod = modifiers or TriggerModifiers()
-    eff_fatigue = max(0.0, fatigue)
-    eff_streak = max(0, streak)
+    eff_heat = max(0.0, heat)
 
-    if scores.direct == 3:
-        p_direct = _clamp01(0.98 * mod.responsive)
-    elif scores.direct == 2:
-        p_direct = _clamp01(_DIRECT2_BASE[scores.value] * (0.65**eff_streak) * mod.responsive)
+    if eval_result.decision == "direct":
+        probability = _clamp01(1.0 * mod.responsive)
+    elif eval_result.decision == "chime":
+        base = _clamp01(chime_rate)
+        decay = _clamp01(decay_factor) ** eff_heat
+        probability = _clamp01(base * decay * max(0.0, mod.proactive))
     else:
-        p_direct = 0.0
+        probability = 0.0
 
-    if scores.interest == 0 or scores.value == 0:
-        p_proactive = 0.0
-    else:
-        base = _PROACTIVE_TABLE[scores.interest][scores.value]
-        if scores.direct == 1:
-            base += 0.04
-        damp = math.exp(-eff_fatigue)
-        p_proactive = _clamp01(base * damp * max(0.0, proactive_scale) * mod.proactive)
-
-    probability = _clamp01(1.0 - (1.0 - p_direct) * (1.0 - p_proactive))
     actual_roll = random.random() if roll is None else roll
     return TriggerDecision(
         should_trigger=actual_roll < probability,
+        decision=eval_result.decision,
         probability=probability,
         roll=actual_roll,
-        p_direct=p_direct,
-        p_proactive=p_proactive,
-        fatigue=eff_fatigue,
-        streak=eff_streak,
+        heat=eff_heat,
     )
 
 
-def _parse_int_in_range(raw: Any, lo: int, hi: int) -> int | None:
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return None
-    return raw if lo <= raw <= hi else None
-
-
-def _parse_scores(content: str) -> TriggerScores | None:
-    """解析模型输出的一行 JSON：{"r":"...","d":0-3,"i":0-3,"v":0-2}。"""
+def _parse_eval(content: str) -> TriggerEval | None:
+    """解析模型输出的一行 JSON：{"reason":"...","decision":"ignore|chime|direct"}。"""
     text = content.strip()
     if text.startswith("```"):
         lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
@@ -161,14 +125,27 @@ def _parse_scores(content: str) -> TriggerScores | None:
 
     if not isinstance(obj, dict):
         return None
-    direct = _parse_int_in_range(obj.get("d"), 0, 3)
-    interest = _parse_int_in_range(obj.get("i"), 0, 3)
-    value = _parse_int_in_range(obj.get("v"), 0, 2)
-    if direct is None or interest is None or value is None:
+    raw_decision = obj.get("decision")
+    if not isinstance(raw_decision, str):
         return None
-    raw_reason = obj.get("r")
+    verdict = raw_decision.strip().lower()
+    if verdict not in _VALID_VERDICTS:
+        return None
+    raw_reason = obj.get("reason")
     reason = " ".join(str(raw_reason).split())[:80] if isinstance(raw_reason, str) else ""
-    return TriggerScores(direct=direct, interest=interest, value=value, reason=reason)
+    return TriggerEval(decision=verdict, reason=reason)  # type: ignore[arg-type]
+
+
+def _format_summary(eval_result: TriggerEval, decision: TriggerDecision) -> str:
+    pct = round(decision.probability * 100)
+    if eval_result.decision == "direct":
+        head = f"直接互动 · {pct}%"
+    elif eval_result.decision == "chime":
+        outcome = "触发" if decision.should_trigger else "冷却跳过"
+        head = f"感兴趣插话 · 概率 {pct}% {outcome}（热度 {decision.heat:.1f}）"
+    else:
+        head = "不参与"
+    return f"{head}｜{eval_result.reason}" if eval_result.reason else head
 
 
 # ── Token Bucket ──────────────────────────────────────────────
@@ -215,18 +192,15 @@ class ContextState:
     debounce_started: float = 0.0
     pending_ctx: PipelineContext | None = None
     pending_delay: asyncio.Task[None] | None = None
-    fatigue: float = 0.0
-    fatigue_updated_at: float = 0.0
-    streak: int = 0
-    last_reply_time: float = 0.0
-    last_interacted_user_id: int | None = None
+    heat: float = 0.0
+    heat_updated_at: float = 0.0
 
 
 # ── 引擎 ──────────────────────────────────────────────────────
 
 
 class TriggerEngine:
-    """管理延迟积累、防抖汇总、多维 LLM 触发器与频率限制。"""
+    """管理延迟积累、防抖汇总、三分类 LLM 触发器与频率限制。"""
 
     def __init__(self) -> None:
         self._states: dict[ContextKey, ContextState] = {}
@@ -272,34 +246,19 @@ class TriggerEngine:
         bucket.refill_interval = refill
         return bucket
 
-    def _decayed_fatigue(self, cs: ContextState, now: float | None = None) -> float:
-        if cs.fatigue <= 0.0:
+    def _decayed_heat(self, cs: ContextState, now: float | None = None) -> float:
+        if cs.heat <= 0.0:
             return 0.0
         cur = time.monotonic() if now is None else now
-        elapsed = max(0.0, cur - cs.fatigue_updated_at)
-        half_life = max(1.0, float(runtime_config.get("trigger_fatigue_half_life", 240.0)))
-        value = cs.fatigue * (0.5 ** (elapsed / half_life))
+        elapsed = max(0.0, cur - cs.heat_updated_at)
+        half_life = max(1.0, float(runtime_config.get("trigger_cooldown_half_life", 180.0)))
+        value = cs.heat * (0.5 ** (elapsed / half_life))
         return 0.0 if value < 1e-4 else value
 
-    def _effective_streak(self, cs: ContextState, pending_user_ids: tuple[int, ...], now: float) -> int:
-        if cs.streak <= 0 or (now - cs.last_reply_time) > _STREAK_TTL_SECONDS:
-            return 0
-        if cs.last_interacted_user_id is None:
-            return 0
-        if any(uid != cs.last_interacted_user_id for uid in pending_user_ids):
-            return 0
-        return cs.streak
-
-    def _record_reply(self, cs: ContextState, user_id: int, now: float | None = None) -> None:
+    def _record_reply(self, cs: ContextState, now: float | None = None) -> None:
         cur = time.monotonic() if now is None else now
-        cs.fatigue = self._decayed_fatigue(cs, cur) + 1.0
-        cs.fatigue_updated_at = cur
-        if (cur - cs.last_reply_time) <= _STREAK_TTL_SECONDS and cs.last_interacted_user_id == user_id:
-            cs.streak += 1
-        else:
-            cs.streak = 1
-        cs.last_reply_time = cur
-        cs.last_interacted_user_id = user_id
+        cs.heat = self._decayed_heat(cs, cur) + 1.0
+        cs.heat_updated_at = cur
 
     async def _resolve_modifiers(self, conversation_id: int) -> TriggerModifiers:
         if self._modifier_provider is None:
@@ -392,8 +351,7 @@ class TriggerEngine:
                     if msg_row_id is not None:
                         cs.last_eval_id = max(cs.last_eval_id, int(msg_row_id))
                     if trace.sent_count > 0:
-                        user_id = getattr(ctx, "user_id", None)
-                        self._record_reply(cs, int(user_id) if user_id is not None else 0)
+                        self._record_reply(cs)
                     cs.pending_ctx = None
                     cs.state = TriggerState.IDLE
                     status = "failed" if trace.failed else "replied" if trace.sent_count else "no_reply"
@@ -431,14 +389,12 @@ class TriggerEngine:
         if cs.debounce_task is not None and not cs.debounce_task.done():
             cs.debounce_task.cancel()
 
-        base_wait = max(0.0, float(runtime_config.get("trigger_debounce_seconds", 4.0)))
-        max_wait = max(base_wait, float(runtime_config.get("trigger_debounce_max_wait", 12.0)))
-        fatigue = self._decayed_fatigue(cs, now)
-        quiet = min(max_wait, base_wait * (1.0 + 0.5 * min(fatigue, 3.0))) if fatigue >= 0.8 else base_wait
+        base_wait = max(0.0, float(runtime_config.get("trigger_debounce_seconds", 3.0)))
+        max_wait = max(base_wait, float(runtime_config.get("trigger_debounce_max_wait", 10.0)))
         remaining = max(0.0, max_wait - (now - cs.debounce_started))
-        wait = min(quiet, remaining)
+        wait = min(base_wait, remaining)
 
-        logger.debug("Scheduled trigger debounce for %s (wait=%.1fs fatigue=%.2f)", key, wait, fatigue)
+        logger.debug("Scheduled trigger debounce for %s (wait=%.1fs)", key, wait)
         cs.debounce_task = asyncio.create_task(self._run_debounced_eval(ctx, key, wait))
 
     async def _run_debounced_eval(self, ctx: PipelineContext, key: ContextKey, wait: float) -> None:
@@ -511,7 +467,7 @@ class TriggerEngine:
         *,
         since_id: int,
     ) -> tuple[bool, int | None]:
-        """调用 trigger provider 评分并结合状态做概率决策。"""
+        """调用 trigger provider 做三分类判定，并结合发言热度做概率抽签。"""
         provider = ctx.provider_mgr.get_trigger_provider()
         if provider is None:
             return False, None
@@ -589,11 +545,11 @@ class TriggerEngine:
         duration_ms = round((time.monotonic() - started) * 1000)
         logger.debug("Trigger eval raw response for %s: %r", key, content)
 
-        scores = _parse_scores(content)
-        if scores is None:
+        eval_result = _parse_eval(content)
+        if eval_result is None:
             await observability.update_trigger(
                 event_id,
-                result="irrelevant",
+                result="ignore",
                 raw_result=content[:512],
                 status="invalid",
                 duration_ms=duration_ms,
@@ -602,32 +558,30 @@ class TriggerEngine:
             return False, event_id
 
         now = time.monotonic()
-        fatigue = self._decayed_fatigue(cs, now)
-        streak = self._effective_streak(cs, tc.pending_user_ids, now)
-        proactive_scale = float(runtime_config.get("trigger_proactive_scale", 1.0))
+        heat = self._decayed_heat(cs, now)
+        chime_rate = _clamp01(float(runtime_config.get("trigger_chime_percent", 45.0)) / 100.0)
+        decay_factor = _clamp01(float(runtime_config.get("trigger_chime_decay", 0.45)))
         modifiers = await self._resolve_modifiers(ctx.conversation_id)
         decision = decide_trigger(
-            scores,
-            fatigue=fatigue,
-            streak=streak,
-            proactive_scale=proactive_scale,
+            eval_result,
+            heat=heat,
+            chime_rate=chime_rate,
+            decay_factor=decay_factor,
             modifiers=modifiers,
         )
 
-        result = "relevant_done" if decision.should_trigger else "irrelevant"
-        status = "pending" if decision.should_trigger else "ignored"
-        summary = (
-            f"d={scores.direct} i={scores.interest} v={scores.value} "
-            f"p={decision.probability:.2f} roll={decision.roll:.2f} "
-            f"f={decision.fatigue:.2f} s={decision.streak}"
-        )
-        if scores.reason:
-            summary = f"{summary} | {scores.reason}"
+        if decision.should_trigger:
+            status = "pending"
+        elif eval_result.decision == "chime":
+            status = "cooldown"
+        else:
+            status = "ignored"
+        summary = _format_summary(eval_result, decision)
 
-        logger.debug("LLM trigger decision for %s: %s (%s)", key, result, summary)
+        logger.debug("LLM trigger decision for %s: %s (%s)", key, eval_result.decision, summary)
         await observability.update_trigger(
             event_id,
-            result=result,
+            result=eval_result.decision,
             raw_result=summary[:512],
             status=status,
             duration_ms=duration_ms,
@@ -636,8 +590,8 @@ class TriggerEngine:
             "trigger",
             ctx.conversation_id,
             {
-                "result": result,
-                "scores": {"d": scores.direct, "i": scores.interest, "v": scores.value},
+                "result": eval_result.decision,
+                "triggered": decision.should_trigger,
                 "probability": round(decision.probability, 3),
             },
         )

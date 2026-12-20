@@ -92,9 +92,10 @@ async def stats(request: web.Request) -> web.Response:
         pool.fetchrow(f"""SELECT
             count(*) FILTER (WHERE source = 'simple')::int AS simple,
             count(*) FILTER (WHERE source = 'llm')::int AS evaluations,
-            count(*) FILTER (WHERE source = 'llm' AND result = 'irrelevant' AND status != 'invalid')::int AS irrelevant,
-            count(*) FILTER (WHERE source = 'llm' AND result = 'relevant_more')::int AS relevant_more,
-            count(*) FILTER (WHERE source = 'llm' AND result = 'relevant_done')::int AS relevant_done,
+            count(*) FILTER (WHERE source = 'llm' AND result IN ('ignore', 'irrelevant') AND status != 'invalid')::int AS irrelevant,
+            count(*) FILTER (WHERE source = 'llm' AND ((result = 'chime' AND status = 'cooldown') OR result = 'relevant_more'))::int AS relevant_more,
+            count(*) FILTER (WHERE source = 'llm' AND result = 'chime' AND status != 'cooldown')::int AS chime,
+            count(*) FILTER (WHERE source = 'llm' AND result IN ('direct', 'relevant_done'))::int AS relevant_done,
             count(*) FILTER (WHERE source = 'llm' AND status = 'invalid')::int AS invalid,
             count(*) FILTER (WHERE source = 'llm' AND result IS NULL)::int AS incomplete,
             count(*) FILTER (WHERE status = 'rate_limited')::int AS rate_limited,

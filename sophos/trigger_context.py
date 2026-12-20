@@ -36,7 +36,6 @@ class TriggerContext:
     pending_text: str
     latest_id: int  # 本次可见的最大消息 id
     pending_ids: list[int]  # 待判断的新消息（不含 bot 自己的）
-    pending_user_ids: tuple[int, ...]  # 待判断消息的发送者集合（去重保序）
     query: str  # 待判断消息的文本，用于检索记忆
 
     @property
@@ -118,13 +117,11 @@ def build_trigger_context(
     first_pending_id = int(pending[0]["id"])
     history_rows = [r for r in rows if int(r["id"]) < first_pending_id]
     pending_block_rows = [r for r in rows if int(r["id"]) >= first_pending_id]
-    pending_users = tuple(dict.fromkeys(int(r["user_id"]) for r in pending if r.get("user_id") is not None))
     return TriggerContext(
         history_text="\n".join(render_line(r, self_user_id) for r in history_rows),
         pending_text="\n".join(render_line(r, self_user_id) for r in pending_block_rows),
         latest_id=max(int(r["id"]) for r in rows),
         pending_ids=[int(r["id"]) for r in pending],
-        pending_user_ids=pending_users,
         query="\n".join(r.get("plain_text") or "" for r in pending),
     )
 
